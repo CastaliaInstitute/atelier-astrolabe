@@ -173,9 +173,10 @@ void faculty175_cycle_lunar_sun_vector(uint32_t anim_ms,
         moon[2] * up[0] - moon[0] * up[2],
         moon[0] * up[1] - moon[1] * up[0],
     };
-    /* Positive means the Sun is on the visible hemisphere (full Moon); a
-     * negative value means it is on the far hemisphere (new Moon). */
-    const double toward = sun[0] * moon[0] + sun[1] * moon[1] + sun[2] * moon[2];
+    /* The renderer's positive observer component illuminates the visible
+     * hemisphere at full Moon. `moon` points from Earth to Moon, so negate
+     * the Sun/Moon dot product to convert into the renderer's coordinates. */
+    const double toward = -(sun[0] * moon[0] + sun[1] * moon[1] + sun[2] * moon[2]);
     *screen_x = (float)(sun[0] * right[0] + sun[1] * right[1] + sun[2] * right[2]);
     *screen_y = (float)(-(sun[0] * up[0] + sun[1] * up[1] + sun[2] * up[2]));
     *toward_observer = (float)fmax(-1.0, fmin(1.0, toward));

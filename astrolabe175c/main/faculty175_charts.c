@@ -1071,16 +1071,23 @@ void faculty175_charts_ensure_family_seed(void)
         nvs_close(nvs);
     }
     if (demo_seeded == 0) {
-        const esp_err_t seed_err = faculty175_charts_save_primary(&k_lunasay_demo_primary);
+        faculty175_birth_chart_t existing_primary = {};
+        const bool primary_existed = charts_read_primary_nvs(&existing_primary);
+        const esp_err_t seed_err = primary_existed
+                                       ? ESP_OK
+                                       : faculty175_charts_save_primary(&k_lunasay_demo_primary);
         if (seed_err == ESP_OK && nvs_open(CHARTS_NVS_NS, NVS_READWRITE, &nvs) == ESP_OK) {
             (void)nvs_set_u8(nvs, CHARTS_KEY_LUNASAY_DEMO_SEEDED, 1);
             (void)nvs_commit(nvs);
             nvs_close(nvs);
-            ESP_LOGI(TAG, "provisioned approved LunaSay demo primary chart");
-            charts_cache_reload_from_nvs();
-            return;
+            if (primary_existed) {
+                ESP_LOGI(TAG, "preserved existing LunaSay primary chart");
+            } else {
+                ESP_LOGI(TAG, "provisioned approved LunaSay demo primary chart");
+            }
+        } else {
+            ESP_LOGW(TAG, "LunaSay demo chart NVRAM provisioning failed: %s", esp_err_to_name(seed_err));
         }
-        ESP_LOGW(TAG, "LunaSay demo chart NVRAM provisioning failed: %s", esp_err_to_name(seed_err));
     }
 
     uint8_t family_seeded = 0;
@@ -1091,6 +1098,10 @@ void faculty175_charts_ensure_family_seed(void)
     if (family_seeded == 0) {
         esp_err_t seed_err = ESP_OK;
         for (size_t i = 0; i < sizeof(k_lunasay_demo_family) / sizeof(k_lunasay_demo_family[0]); ++i) {
+            faculty175_birth_chart_t existing_profile = {};
+            if (charts_read_profile_nvs((int)i, &existing_profile)) {
+                continue;
+            }
             seed_err = faculty175_charts_profile_save((int)i, &k_lunasay_demo_family[i]);
             if (seed_err != ESP_OK) break;
         }
@@ -1101,10 +1112,9 @@ void faculty175_charts_ensure_family_seed(void)
         }
         if (seed_err == ESP_OK) {
             ESP_LOGI(TAG, "provisioned approved LunaSay family charts");
-            charts_cache_reload_from_nvs();
-            return;
+        } else {
+            ESP_LOGW(TAG, "LunaSay family chart NVRAM provisioning failed: %s", esp_err_to_name(seed_err));
         }
-        ESP_LOGW(TAG, "LunaSay family chart NVRAM provisioning failed: %s", esp_err_to_name(seed_err));
     }
 #endif
     if (nvs_open(CHARTS_NVS_NS, NVS_READWRITE, &nvs) != ESP_OK) {
@@ -1113,13 +1123,6 @@ void faculty175_charts_ensure_family_seed(void)
     uint8_t seeded = 0;
     if (nvs_get_u8(nvs, CHARTS_KEY_SEEDED, &seeded) == ESP_OK && seeded != 0) {
         nvs_close(nvs);
-#if defined(ASTROLABE_FORCE_VARIANT_LUNASAY)
-        faculty175_birth_chart_t existing = {};
-        if (!charts_read_primary_nvs(&existing)) {
-            (void)faculty175_charts_save_primary(&k_lunasay_demo_primary);
-            ESP_LOGI(TAG, "seeded authorized LunaSay demo primary chart");
-        }
-#endif
         charts_cache_reload_from_nvs();
         return;
     }
