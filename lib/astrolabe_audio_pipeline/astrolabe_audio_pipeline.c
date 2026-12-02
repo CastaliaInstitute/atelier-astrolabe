@@ -2,6 +2,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -112,6 +113,7 @@ struct astrolabe_audio_pipeline {
     bool speech_active;
     volatile bool manual_capture;
     bool manual_capture_active;
+    bool manual_speech_detected;
     bool unhealthy;
     uint8_t *capture_ram;
     size_t capture_ram_cap;
@@ -119,6 +121,7 @@ struct astrolabe_audio_pipeline {
     size_t turn_pcm_len;
     size_t turn_pcm_cap;
     bool turn_transport_failed;
+    bool last_turn_no_speech;
     bool turn_pcm_truncated;
     uint32_t silence_frames;
     uint32_t speech_frames;
@@ -141,6 +144,7 @@ struct astrolabe_audio_pipeline {
     volatile bool listen_should_run;
     bool spiffs_mounted;
     esp_websocket_client_handle_t rolling_client;
+    SemaphoreHandle_t rolling_session_lock;
     voice_result_t *rolling_result;
     stream_response_ctx_t *rolling_response;
 };
@@ -156,6 +160,7 @@ struct voice_result {
 
 struct stream_response_ctx {
     voice_result_t *result;
+    SemaphoreHandle_t lock;
     char *message;
     size_t message_cap;
     size_t message_len;
@@ -164,6 +169,8 @@ struct stream_response_ctx {
     esp_err_t err;
     bool response_done;
     bool transport_failed;
+    bool application_error;
+    bool no_speech;
 };
 
 static uint32_t ticks_ms(void)
@@ -221,8 +228,11 @@ static bool rolling_websocket_enabled(const astrolabe_audio_pipeline_t *p)
 
 static bool capture_uses_ram(const astrolabe_audio_pipeline_t *p)
 {
-    (void)p;
-    return false;
+    /* Rolling WebSocket capture is a realtime path: writing each 20 ms frame
+     * to SPIFFS throttles microphone reads and can stretch a half-second
+     * segment across several seconds. Keep those segments in PSRAM instead;
+     * queue_utterance also mirrors them for a complete-turn HTTP retry. */
+    return rolling_websocket_enabled(p);
 }
 
 static bool should_idle_listen_between_turns(const astrolabe_audio_pipeline_t *p)
@@ -255,6 +265,14 @@ static size_t turn_pcm_mirror_max_bytes(const astrolabe_audio_pipeline_t *p)
     size_t cap = p->segment_cap_bytes * (size_t)p->capture_ring_slots;
     if (cap < MIN_TURN_MIRROR_MAX_BYTES) {
         cap = MIN_TURN_MIRROR_MAX_BYTES;
+    }
+    /* Keep enough of the turn to retry the HTTP pipeline if WebSocket STT
+     * fails. Ring capacity is for queued segment ownership, not turn length. */
+    const size_t full_turn_cap =
+        (size_t)(p->cfg.max_seconds ? p->cfg.max_seconds : DEFAULT_MAX_SECONDS) *
+        (size_t)cfg_stt_sample_rate_hz(p) * sizeof(int16_t);
+    if (cap < full_turn_cap) {
+        cap = full_turn_cap;
     }
     return cap;
 }
@@ -337,20 +355,14 @@ static void *pipeline_calloc_prefer_psram(size_t count, size_t size)
     return ptr;
 }
 
-static StackType_t *pipeline_alloc_stack(size_t words, bool prefer_psram)
+static StackType_t *pipeline_alloc_voice_stack(size_t words)
 {
     const size_t bytes = words * sizeof(StackType_t);
-    StackType_t *stack = NULL;
-    if (prefer_psram) {
-        stack = heap_caps_malloc(bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    }
-    if (stack == NULL) {
-        stack = heap_caps_malloc(bytes, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
-    }
-    if (stack == NULL && !prefer_psram) {
-        stack = heap_caps_malloc(bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    }
-    return stack;
+    /* The voice task refreshes chart and cycle context from NVS before each
+     * streamed turn. NVS reads disable the flash cache, when the active task
+     * stack must reside in internal RAM. A PSRAM stack passes ordinary task
+     * execution but triggers ESP-IDF's cache-disabled stack assertion here. */
+    return heap_caps_malloc(bytes, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
 }
 
 static esp_err_t start_listen_task_if_needed(astrolabe_audio_pipeline_t *p)
@@ -438,7 +450,12 @@ static char *json_escape_alloc(const char *src)
     if (src == NULL) {
         return strdup("");
     }
-    size_t cap = strlen(src) * 2 + 8;
+    const size_t src_len = strlen(src);
+    if (src_len > (SIZE_MAX - 1u) / 6u) {
+        return NULL;
+    }
+    /* JSON control characters may expand to six bytes (\u00XX). */
+    const size_t cap = src_len * 6u + 1u;
     char *out = heap_caps_malloc(cap, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (out == NULL) {
         out = malloc(cap);
@@ -447,11 +464,21 @@ static char *json_escape_alloc(const char *src)
         return NULL;
     }
     size_t w = 0;
-    for (const unsigned char *s = (const unsigned char *)src; *s != '\0' && w + 2 < cap; ++s) {
-        if (*s == '"' || *s == '\\') {
+    static const char hex[] = "0123456789abcdef";
+    for (const unsigned char *s = (const unsigned char *)src; *s != '\0'; ++s) {
+        if (*s < 0x20u) {
             out[w++] = '\\';
+            out[w++] = 'u';
+            out[w++] = '0';
+            out[w++] = '0';
+            out[w++] = hex[*s >> 4];
+            out[w++] = hex[*s & 0x0fu];
+        } else if (*s == '"' || *s == '\\') {
+            out[w++] = '\\';
+            out[w++] = (char)*s;
+        } else {
+            out[w++] = (char)*s;
         }
-        out[w++] = (char)*s;
     }
     out[w] = '\0';
     return out;
@@ -1354,6 +1381,12 @@ static void stream_response_handle_json(stream_response_ctx_t *ctx, char *json)
         ESP_LOGW(TAG, "voice-stream error code=%s message=%s",
                  code[0] != '\0' ? code : "?",
                  message[0] != '\0' ? message : "?");
+        ctx->no_speech = strcmp(code, "voice_pipeline_stt_http") == 0 &&
+                         strstr(message, "No speech detected") != NULL;
+        /* A complete server error proves the websocket transport worked.
+         * Retrying the same request through HTTP can repeat a deterministic
+         * provider error and stall this real-time voice task. */
+        ctx->application_error = true;
         ctx->err = ESP_FAIL;
         ctx->event_count++;
     }
@@ -1369,17 +1402,17 @@ static void stream_response_event(void *handler_arg, esp_event_base_t base, int3
     }
     if (event_id == WEBSOCKET_EVENT_CONNECTED) {
         ESP_LOGI(TAG, "voice-stream websocket connected");
-        return;
+        goto done;
     }
     if (event_id == WEBSOCKET_EVENT_DISCONNECTED) {
         ESP_LOGW(TAG, "voice-stream websocket disconnected");
         ctx->transport_failed = true;
-        return;
+        goto done;
     }
     if (event_id == WEBSOCKET_EVENT_CLOSED) {
         ESP_LOGW(TAG, "voice-stream websocket closed");
         ctx->transport_failed = true;
-        return;
+        goto done;
     }
     if (event_id == WEBSOCKET_EVENT_ERROR) {
         if (data != NULL) {
@@ -1389,13 +1422,13 @@ static void stream_response_event(void *handler_arg, esp_event_base_t base, int3
         ctx->err = ESP_FAIL;
         ctx->transport_failed = true;
         ctx->event_count++;
-        return;
+        goto done;
     }
     if (data == NULL) {
-        return;
+        goto done;
     }
     if (event_id != WEBSOCKET_EVENT_DATA || data->data_ptr == NULL || data->data_len <= 0) {
-        return;
+        goto done;
     }
 
     const size_t payload_len = data->payload_len > 0 ? (size_t)data->payload_len : (size_t)data->data_len;
@@ -1420,7 +1453,7 @@ static void stream_response_event(void *handler_arg, esp_event_base_t base, int3
     if (ctx->message == NULL || payload_off + (size_t)data->data_len > ctx->message_cap - 1) {
         ctx->err = ESP_ERR_NO_MEM;
         ctx->event_count++;
-        return;
+        goto done;
     }
     memcpy(ctx->message + payload_off, data->data_ptr, (size_t)data->data_len);
     const size_t end = payload_off + (size_t)data->data_len;
@@ -1428,11 +1461,15 @@ static void stream_response_event(void *handler_arg, esp_event_base_t base, int3
         ctx->message_len = end;
     }
     if (ctx->message_len < payload_len || !data->fin) {
-        return;
+        goto done;
     }
     ctx->message[payload_len] = '\0';
     stream_response_handle_json(ctx, ctx->message);
     ctx->message_len = 0;
+done:
+    /* This callback runs on the websocket event task. Keep it lock-free:
+     * the session owner stops and destroys the client before resetting or
+     * freeing this context, so callback state remains single-writer here. */
 }
 
 static void rolling_stream_reset_result(voice_result_t *result)
@@ -1452,11 +1489,18 @@ static void rolling_stream_reset_response(stream_response_ctx_t *ctx)
     if (ctx == NULL) {
         return;
     }
+    /* The websocket event callback is lock-free by design. Do not take/give
+     * its mutex here: a prior server error can close the client while an event
+     * is being delivered, leaving this handle unusable on the close/retry
+     * path. Session open/close already serializes lifecycle changes; response
+     * fields are reset by the voice task before its next send. */
     ctx->event_count = 0;
     ctx->websocket_status_code = 0;
     ctx->err = ESP_OK;
     ctx->response_done = false;
     ctx->transport_failed = false;
+    ctx->application_error = false;
+    ctx->no_speech = false;
     ctx->message_len = 0;
 }
 
@@ -1469,7 +1513,7 @@ static bool rolling_stream_wait_event(const stream_response_ctx_t *ctx, uint32_t
     return ctx != NULL && ctx->event_count != seen_count;
 }
 
-static void rolling_stream_session_close(astrolabe_audio_pipeline_t *p)
+static void rolling_stream_session_close_unlocked(astrolabe_audio_pipeline_t *p)
 {
     if (p == NULL) {
         return;
@@ -1481,11 +1525,25 @@ static void rolling_stream_session_close(astrolabe_audio_pipeline_t *p)
         (void)esp_websocket_unregister_events(client, WEBSOCKET_EVENT_ANY, stream_response_event);
     }
     if (client != NULL) {
-        (void)esp_websocket_client_close(client, pdMS_TO_TICKS(1000));
+        (void)esp_websocket_client_stop(client);
         (void)esp_websocket_client_destroy(client);
     }
     rolling_stream_reset_response(p->rolling_response);
     rolling_stream_reset_result(p->rolling_result);
+}
+
+static void rolling_stream_session_close(astrolabe_audio_pipeline_t *p)
+{
+    if (p == NULL) {
+        return;
+    }
+    if (p->rolling_session_lock != NULL) {
+        xSemaphoreTake(p->rolling_session_lock, portMAX_DELAY);
+    }
+    rolling_stream_session_close_unlocked(p);
+    if (p->rolling_session_lock != NULL) {
+        xSemaphoreGive(p->rolling_session_lock);
+    }
 }
 
 static void rolling_stream_state_free(astrolabe_audio_pipeline_t *p)
@@ -1494,6 +1552,10 @@ static void rolling_stream_state_free(astrolabe_audio_pipeline_t *p)
         return;
     }
     if (p->rolling_response != NULL) {
+        if (p->rolling_response->lock != NULL) {
+            vSemaphoreDelete(p->rolling_response->lock);
+            p->rolling_response->lock = NULL;
+        }
         free(p->rolling_response->message);
         p->rolling_response->message = NULL;
         free(p->rolling_response);
@@ -1506,7 +1568,7 @@ static void rolling_stream_state_free(astrolabe_audio_pipeline_t *p)
     }
 }
 
-static esp_err_t rolling_stream_session_open(astrolabe_audio_pipeline_t *p)
+static esp_err_t rolling_stream_session_open_unlocked(astrolabe_audio_pipeline_t *p)
 {
     if (p == NULL) {
         return ESP_ERR_INVALID_ARG;
@@ -1555,7 +1617,7 @@ static esp_err_t rolling_stream_session_open(astrolabe_audio_pipeline_t *p)
 
     esp_err_t err = ESP_FAIL;
     for (uint32_t attempt = 0; attempt < STREAM_OPEN_RETRIES; ++attempt) {
-        rolling_stream_session_close(p);
+        rolling_stream_session_close_unlocked(p);
 
         esp_websocket_client_config_t ws_cfg = {
             .uri = p->cfg.stream_url,
@@ -1580,8 +1642,11 @@ static esp_err_t rolling_stream_session_open(astrolabe_audio_pipeline_t *p)
         }
         if (p->rolling_response == NULL) {
             p->rolling_response = pipeline_calloc_prefer_internal(1, sizeof(*p->rolling_response));
+            if (p->rolling_response != NULL) {
+                p->rolling_response->lock = xSemaphoreCreateMutex();
+            }
         }
-        if (p->rolling_result == NULL || p->rolling_response == NULL) {
+        if (p->rolling_result == NULL || p->rolling_response == NULL || p->rolling_response->lock == NULL) {
             err = ESP_ERR_NO_MEM;
             break;
         }
@@ -1660,7 +1725,22 @@ static esp_err_t rolling_stream_session_open(astrolabe_audio_pipeline_t *p)
     free(response_format);
 
     if (err != ESP_OK) {
-        rolling_stream_session_close(p);
+        rolling_stream_session_close_unlocked(p);
+    }
+    return err;
+}
+
+static esp_err_t rolling_stream_session_open(astrolabe_audio_pipeline_t *p)
+{
+    if (p == NULL) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (p->rolling_session_lock != NULL) {
+        xSemaphoreTake(p->rolling_session_lock, portMAX_DELAY);
+    }
+    const esp_err_t err = rolling_stream_session_open_unlocked(p);
+    if (p->rolling_session_lock != NULL) {
+        xSemaphoreGive(p->rolling_session_lock);
     }
     return err;
 }
@@ -1682,6 +1762,9 @@ static void rolling_stream_copy_snapshot(const voice_result_t *src, voice_result
 
 static esp_err_t stream_pcm_file(astrolabe_audio_pipeline_t *p, const utterance_t *utt, voice_result_t *result)
 {
+    if (utt->final_segment) {
+        p->last_turn_no_speech = false;
+    }
     if (p->cfg.stream_url == NULL || p->cfg.stream_url[0] == '\0') {
         return ESP_ERR_NOT_SUPPORTED;
     }
@@ -1832,6 +1915,9 @@ static esp_err_t stream_pcm_file(astrolabe_audio_pipeline_t *p, const utterance_
             }
         }
     }
+    if (utt->final_segment && p->rolling_response != NULL) {
+        p->last_turn_no_speech = p->rolling_response->no_speech;
+    }
 
     if (result != NULL && p->rolling_result != NULL && utt->final_segment &&
         p->rolling_result->reply[0] != '\0' &&
@@ -1848,11 +1934,13 @@ static esp_err_t stream_pcm_file(astrolabe_audio_pipeline_t *p, const utterance_
     }
 
     const bool transport_bad = p->rolling_response != NULL && p->rolling_response->transport_failed;
+    const bool application_error = p->rolling_response != NULL && p->rolling_response->application_error;
     const bool client_connected = p->rolling_client != NULL && esp_websocket_client_is_connected(p->rolling_client);
     if (!utt->final_segment && (err != ESP_OK || transport_bad || (p->rolling_client != NULL && !client_connected))) {
         p->turn_transport_failed = true;
     }
-    if (utt->final_segment && p->turn_transport_failed && p->turn_pcm != NULL && p->turn_pcm_len > 0 &&
+    if (utt->final_segment && !p->last_turn_no_speech && p->turn_transport_failed &&
+        p->turn_pcm != NULL && p->turn_pcm_len > 0 &&
         !p->turn_pcm_truncated) {
         ESP_LOGW(TAG, "voice-stream turn degraded earlier; retrying final turn via HTTP buffer (%uB)",
                  (unsigned)p->turn_pcm_len);
@@ -1860,7 +1948,10 @@ static esp_err_t stream_pcm_file(astrolabe_audio_pipeline_t *p, const utterance_
         voice_result_free(result);
         memset(result, 0, sizeof(*result));
         err = post_pcm_buffer(p, p->turn_pcm, p->turn_pcm_len, result);
-    } else if (utt->final_segment && err != ESP_OK && p->turn_pcm != NULL && p->turn_pcm_len > 0 &&
+    } else if (utt->final_segment && application_error) {
+        ESP_LOGW(TAG, "voice-stream server rejected turn; skipping duplicate HTTP fallback");
+    } else if (utt->final_segment && !p->last_turn_no_speech && err != ESP_OK &&
+               p->turn_pcm != NULL && p->turn_pcm_len > 0 &&
                !p->turn_pcm_truncated) {
         ESP_LOGW(TAG, "voice-stream final segment failed; retrying full turn via HTTP buffer (%uB)",
                  (unsigned)p->turn_pcm_len);
@@ -1868,6 +1959,8 @@ static esp_err_t stream_pcm_file(astrolabe_audio_pipeline_t *p, const utterance_
         voice_result_free(result);
         memset(result, 0, sizeof(*result));
         err = post_pcm_buffer(p, p->turn_pcm, p->turn_pcm_len, result);
+    } else if (utt->final_segment && p->last_turn_no_speech) {
+        ESP_LOGI(TAG, "voice-stream got no-speech result; skipping redundant HTTP transcription retry");
     } else if (utt->final_segment && err != ESP_OK && p->turn_pcm_truncated) {
         ESP_LOGW(TAG,
                  "voice-stream final segment failed; skipping HTTP whole-turn fallback because PSRAM mirror is truncated (%uB)",
@@ -2290,6 +2383,7 @@ static bool queue_utterance(astrolabe_audio_pipeline_t *p, bool final_segment)
     }
     if (final_segment) {
         p->manual_capture_active = false;
+        p->manual_speech_detected = false;
         p->manual_capture_deadline_ms = 0;
         p->turn_segment_count = 0;
         // Block immediate re-trigger from the same utterance tail while the
@@ -2405,6 +2499,22 @@ static bool push_frame(astrolabe_audio_pipeline_t *p, const int16_t *frame, size
     }
     const uint32_t threshold = p->speech_active ? dynamic_end_threshold(p) : dynamic_start_threshold(p);
     const bool voiced = p->last_rms >= threshold;
+    const bool bounded_manual = p->manual_capture_active && p->manual_capture_deadline_ms != 0;
+    if (bounded_manual && !p->manual_speech_detected) {
+        if (p->last_rms >= dynamic_start_threshold(p)) {
+            if (p->speech_frames < UINT32_MAX) p->speech_frames++;
+            if (p->speech_frames >= p->cfg.start_frames) {
+                p->manual_speech_detected = true;
+                p->silence_frames = 0;
+                ESP_LOGI(TAG, "bounded listen detected user speech rms=%u threshold=%u",
+                         (unsigned)p->last_rms, (unsigned)dynamic_start_threshold(p));
+            }
+        } else {
+            p->speech_frames = 0;
+        }
+    } else if (bounded_manual && p->manual_speech_detected && voiced) {
+        p->silence_frames = 0;
+    }
     if (!p->speech_active) {
         if (voiced && ++p->speech_frames >= p->cfg.start_frames) {
             if (!begin_capture_file(p)) {
@@ -2476,15 +2586,23 @@ static bool push_frame(astrolabe_audio_pipeline_t *p, const int16_t *frame, size
         return queue_utterance(p, true);
     }
     if (voiced) {
-        if (p->silence_frames > VAD_SILENCE_LEAK_FRAMES) {
-            p->silence_frames -= VAD_SILENCE_LEAK_FRAMES;
-        } else {
-            p->silence_frames = 0;
+        /* Spoken-language pauses commonly exceed 250 ms. Do not let a later
+         * voiced frame erase the silence already observed; otherwise a
+         * sentence with internal pauses can keep rolling forever and flood
+         * the websocket with repeated non-final segment commits. */
+        if (p->silence_frames > 0) {
+            p->silence_frames--;
         }
     } else {
         if (p->manual_capture_active) {
             update_noise_floor(p, p->last_rms);
             if (p->manual_capture_deadline_ms != 0) {
+                if (p->manual_speech_detected &&
+                    ++p->silence_frames >= p->cfg.silence_frames) {
+                    ESP_LOGI(TAG, "bounded listen VAD end bytes=%u silence=%u",
+                             (unsigned)p->capture_len_bytes, (unsigned)p->silence_frames);
+                    return queue_utterance(p, true);
+                }
                 return false;
             }
         }
@@ -2517,7 +2635,7 @@ static bool push_frame(astrolabe_audio_pipeline_t *p, const int16_t *frame, size
                 p->turn_segment_count = 0;
                 (void)drain_queued_segments(p, "no speech");
                 reset_capture(p);
-                emit(p, ASTROLABE_AUDIO_PIPELINE_EVENT_ERROR, "No speech detected");
+                emit(p, ASTROLABE_AUDIO_PIPELINE_EVENT_LISTENING, NULL);
             }
             return false;
         }
@@ -2594,7 +2712,12 @@ static void voice_task(void *arg)
             stop_listen_task_if_running(p, 1000);
             ESP_LOGI(TAG, "voice listen stop complete for final segment #%u", (unsigned)utt.sequence);
         } else if (utt.final_segment) {
-            ESP_LOGI(TAG, "voice keeping listen active for duplex final segment #%u", (unsigned)utt.sequence);
+            /* Keep capture active for the user's reply, but freeze it as soon
+             * as the utterance is finalized. Otherwise VAD can start another
+             * turn while this websocket commit is pending and interleave
+             * frames and commits on the shared socket. */
+            ESP_LOGI(TAG, "voice pausing listen for duplex final segment #%u", (unsigned)utt.sequence);
+            stop_listen_task_if_running(p, 1000);
         }
         if (utt.final_segment) {
             emit(p, ASTROLABE_AUDIO_PIPELINE_EVENT_THINKING, NULL);
@@ -2662,6 +2785,7 @@ static void voice_task(void *arg)
             p->capture_slot_busy[utt.slot] = false;
         }
         if (err != ESP_OK) {
+            const bool no_speech = utt.final_segment && p->last_turn_no_speech;
             if (utt.final_segment && result->reply[0] == '\0' && p->rolling_result != NULL &&
                 (p->rolling_result->reply[0] != '\0' || p->rolling_result->transcript[0] != '\0')) {
                 rolling_stream_copy_snapshot(p->rolling_result, result, false);
@@ -2692,7 +2816,11 @@ static void voice_task(void *arg)
             voice_result_free(result);
             free(result);
             turn_pcm_reset(p);
-            emit(p, ASTROLABE_AUDIO_PIPELINE_EVENT_ERROR, "voice-pipeline");
+            if (no_speech) {
+                ESP_LOGI(TAG, "empty speech window; returning to listening without error UI");
+            } else {
+                emit(p, ASTROLABE_AUDIO_PIPELINE_EVENT_ERROR, "voice-pipeline");
+            }
             start_capture_cooldown(p);
             if (should_idle_listen_between_turns(p) && start_listen_task_if_needed(p) == ESP_OK) {
                 emit(p, ASTROLABE_AUDIO_PIPELINE_EVENT_LISTENING, NULL);
@@ -2742,6 +2870,19 @@ static void voice_task(void *arg)
         (capture_uses_ram(p) ? drain_queued_segments : drain_queued_segments_keep_files)(p, "final success");
         emit(p, ASTROLABE_AUDIO_PIPELINE_EVENT_TURN_DONE, NULL);
         start_capture_cooldown(p);
+        if (p->cfg.post_reply_listen_ms > 0 && rolling_websocket_enabled(p)) {
+            esp_err_t listen_err = rolling_stream_session_open(p);
+            if (listen_err == ESP_OK) {
+                listen_err = astrolabe_audio_pipeline_trigger_capture_for_ms(
+                    p, p->cfg.post_reply_listen_ms);
+            }
+            if (listen_err == ESP_OK) {
+                ESP_LOGI(TAG, "post-reply listen armed ms=%u", (unsigned)p->cfg.post_reply_listen_ms);
+            } else {
+                rolling_stream_session_close(p);
+                ESP_LOGW(TAG, "post-reply listen unavailable: %s", esp_err_to_name(listen_err));
+            }
+        }
         if (should_idle_listen_between_turns(p) && start_listen_task_if_needed(p) == ESP_OK) {
             emit(p, ASTROLABE_AUDIO_PIPELINE_EVENT_LISTENING, NULL);
         } else if (should_idle_listen_between_turns(p)) {
@@ -2765,6 +2906,11 @@ esp_err_t astrolabe_audio_pipeline_create(const astrolabe_audio_pipeline_config_
     }
     astrolabe_audio_pipeline_t *p = pipeline_calloc_prefer_psram(1, sizeof(*p));
     if (p == NULL) {
+        return ESP_ERR_NO_MEM;
+    }
+    p->rolling_session_lock = xSemaphoreCreateMutex();
+    if (p->rolling_session_lock == NULL) {
+        free(p);
         return ESP_ERR_NO_MEM;
     }
     p->cfg = *config;
@@ -2814,7 +2960,7 @@ esp_err_t astrolabe_audio_pipeline_create(const astrolabe_audio_pipeline_config_
     }
     const uint32_t voice_stack_bytes = p->cfg.voice_stack ? p->cfg.voice_stack : DEFAULT_VOICE_STACK;
     p->voice_task_stack_words = (voice_stack_bytes + sizeof(StackType_t) - 1u) / sizeof(StackType_t);
-    p->voice_task_stack_storage = pipeline_alloc_stack(p->voice_task_stack_words, p->cfg.duplex);
+    p->voice_task_stack_storage = pipeline_alloc_voice_stack(p->voice_task_stack_words);
     p->voice_task_tcb_storage =
         heap_caps_malloc(sizeof(StaticTask_t), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
     if (p->listen_task_stack_storage == NULL || p->listen_task_tcb_storage == NULL ||
@@ -2988,6 +3134,10 @@ void astrolabe_audio_pipeline_destroy(astrolabe_audio_pipeline_t *p)
     }
     rolling_stream_session_close(p);
     rolling_stream_state_free(p);
+    if (p->rolling_session_lock != NULL) {
+        vSemaphoreDelete(p->rolling_session_lock);
+        p->rolling_session_lock = NULL;
+    }
     reset_capture(p);
     if (!capture_uses_ram(p)) {
         for (uint32_t slot = 0; slot < p->capture_ring_slots; ++slot) {
@@ -3054,6 +3204,7 @@ esp_err_t astrolabe_audio_pipeline_trigger_capture_for_ms(astrolabe_audio_pipeli
     }
     p->manual_capture_hold_ms = hold_ms;
     p->manual_capture = true;
+    p->manual_speech_detected = false;
     p->manual_capture_armed_ms = ticks_ms();
     p->manual_capture_quiet_frames = 0;
     p->noise_rms = 0;

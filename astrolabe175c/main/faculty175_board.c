@@ -22,8 +22,10 @@
 #include "audio_codec_ctrl_if.h"
 #include "esp_lcd_co5300.h"
 #include "esp_lcd_panel_io.h"
+#include "esp_lcd_io_i2c.h"
 #include "esp_lcd_panel_ops.h"
 #include "esp_log.h"
+#include "esp_lcd_touch_cst9217.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
@@ -44,7 +46,7 @@ static const char *TAG = "faculty_board";
  * at normal conversational distance.  Apply modest gain while converting to
  * mono; the 32-bit accumulator and explicit saturation below preserve headroom.
  */
-static const int32_t FACULTY175_MIC_MONO_GAIN = 3;
+static const int32_t FACULTY175_MIC_MONO_GAIN = 2;
 
 /* Waveshare ESP32-S3-Touch-AMOLED-1.75C — CO5300 466×466 QSPI (NOT 1.8″ SH8601).
  *
@@ -93,15 +95,15 @@ static const int32_t FACULTY175_MIC_MONO_GAIN = 3;
 #define FACULTY175_ES8311_DAC_REG37 0x37
 #define FACULTY175_AUDIO_MIN_PROBE_PEAK 1
 #define FACULTY175_AUDIO_WARN_PROBE_PEAK 32
-#define FACULTY175_SPEAKER_VOLUME 100
+#define FACULTY175_SPEAKER_VOLUME 92
 #define FACULTY175_AUDIO_MAX_READ_SAMPLES 1024
 #define FACULTY175_ES7210_CHANNELS 4
 #define FACULTY175_ES7210_CAPTURE_CHANNELS 1
 #define FACULTY175_ES7210_HALFWORD_GROUPS_PER_FRAME 2
 #define FACULTY175_ES7210_CHANNEL_MASK ESP_CODEC_DEV_MAKE_CHANNEL_MASK(0)
 #define FACULTY175_AEC_REF_SAMPLES 65536
-#define FACULTY175_I2S_DMA_DESC_NUM 3
-#define FACULTY175_I2S_DMA_FRAME_NUM 96
+#define FACULTY175_I2S_DMA_DESC_NUM 16
+#define FACULTY175_I2S_DMA_FRAME_NUM 384
 #define FACULTY175_AEC_TAIL_MS 650
 #define FACULTY175_AEC_MIN_REF_RMS 80
 #define FACULTY175_AEC_MAX_GAIN_Q15 (2 * 32768)
@@ -136,8 +138,11 @@ static esp_codec_dev_handle_t s_mic_codec;
 static const audio_codec_data_if_t *s_i2s_data_if;
 static i2s_chan_handle_t s_i2s_tx;
 static i2s_chan_handle_t s_i2s_rx;
+static bool s_i2s_tx_enabled;
+static bool s_i2s_rx_enabled;
 static esp_lcd_panel_handle_t s_panel;
 static esp_lcd_panel_io_handle_t s_panel_io;
+static esp_lcd_panel_io_handle_t s_touch_panel_io;
 static SemaphoreHandle_t s_flush_done;
 static SemaphoreHandle_t s_display_lock;
 static uint16_t *s_fb;
@@ -158,6 +163,7 @@ static uint32_t s_audio_read_frames;
 static int s_audio_selected_ch = -1;
 static SemaphoreHandle_t s_audio_read_mux;
 static bool s_spk_open;
+static bool s_speaker_pa_active;
 static bool s_mic_open;
 static uint32_t s_spk_rate_hz = FACULTY175_AUDIO_RATE;
 static int16_t *s_aec_ref;
@@ -749,6 +755,31 @@ esp_err_t faculty175_i2c_write_read(uint8_t addr_7bit,
     return faculty175_i2c_hw_write_read(addr_7bit, wr, wr_len, rd, rd_len);
 }
 
+esp_err_t faculty175_touch_panel_io_read(uint16_t reg, uint8_t *data, size_t len)
+{
+    if (data == NULL || len == 0 || s_touch_panel_io == NULL) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    /* CST9217's 16-bit register protocol uses the high byte as the I2C
+     * command and the low byte as its single data parameter. The panel-I/O
+     * layer sends the command and parameter in one transaction, then RX with
+     * lcd_cmd=-1 performs a separate receive transaction, as required by the
+     * controller (and by the vendor driver). */
+    esp_err_t err = esp_lcd_panel_io_tx_param(s_touch_panel_io,
+                                               (uint8_t)(reg >> 8),
+                                               (uint8_t[]){(uint8_t)reg}, 1);
+    if (err != ESP_OK) {
+        return err;
+    }
+    vTaskDelay(pdMS_TO_TICKS(2));
+    return esp_lcd_panel_io_rx_param(s_touch_panel_io, -1, data, len);
+}
+
+esp_lcd_panel_io_handle_t faculty175_touch_panel_io_handle(void)
+{
+    return s_touch_panel_io;
+}
+
 static void faculty175_log_i2c_lines(const char *stage)
 {
     ESP_LOGI(TAG,
@@ -1076,20 +1107,33 @@ static esp_err_t faculty175_i2s_set_rate(uint32_t hz)
         return ESP_ERR_INVALID_STATE;
     }
 
-    esp_err_t err = i2s_channel_disable(s_i2s_tx);
-    if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
-        ESP_RETURN_ON_ERROR(err, TAG, "i2s tx dis");
+    esp_err_t err = ESP_OK;
+    if (s_i2s_tx_enabled) {
+        err = i2s_channel_disable(s_i2s_tx);
+        if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
+            ESP_RETURN_ON_ERROR(err, TAG, "i2s tx dis");
+        }
+        s_i2s_tx_enabled = false;
     }
-    err = i2s_channel_disable(s_i2s_rx);
-    if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
-        ESP_RETURN_ON_ERROR(err, TAG, "i2s rx dis");
+    if (s_i2s_rx_enabled) {
+        err = i2s_channel_disable(s_i2s_rx);
+        if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
+            ESP_RETURN_ON_ERROR(err, TAG, "i2s rx dis");
+        }
+        s_i2s_rx_enabled = false;
     }
 
     i2s_std_clk_config_t clk_cfg = I2S_STD_CLK_DEFAULT_CONFIG(hz);
     ESP_RETURN_ON_ERROR(i2s_channel_reconfig_std_clock(s_i2s_tx, &clk_cfg), TAG, "i2s tx clk");
     ESP_RETURN_ON_ERROR(i2s_channel_reconfig_std_clock(s_i2s_rx, &clk_cfg), TAG, "i2s rx clk");
-    ESP_RETURN_ON_ERROR(i2s_channel_enable(s_i2s_tx), TAG, "i2s tx en");
-    ESP_RETURN_ON_ERROR(i2s_channel_enable(s_i2s_rx), TAG, "i2s rx en");
+    if (!s_i2s_tx_enabled) {
+        ESP_RETURN_ON_ERROR(i2s_channel_enable(s_i2s_tx), TAG, "i2s tx en");
+        s_i2s_tx_enabled = true;
+    }
+    if (!s_i2s_rx_enabled) {
+        ESP_RETURN_ON_ERROR(i2s_channel_enable(s_i2s_rx), TAG, "i2s rx en");
+        s_i2s_rx_enabled = true;
+    }
     return ESP_OK;
 }
 
@@ -1134,8 +1178,10 @@ static esp_err_t faculty175_i2s_init(uint32_t hz)
     ESP_GOTO_ON_ERROR(ret, fail, TAG, "i2s rx std");
     ret = i2s_channel_enable(s_i2s_tx);
     ESP_GOTO_ON_ERROR(ret, fail, TAG, "i2s tx en");
+    s_i2s_tx_enabled = true;
     ret = i2s_channel_enable(s_i2s_rx);
     ESP_GOTO_ON_ERROR(ret, fail, TAG, "i2s rx en");
+    s_i2s_rx_enabled = true;
 
     audio_codec_i2s_cfg_t i2s_cfg = {
         .port = FACULTY175_I2S_PORT,
@@ -1150,10 +1196,12 @@ fail:
     if (s_i2s_rx != NULL) {
         (void)i2s_del_channel(s_i2s_rx);
         s_i2s_rx = NULL;
+        s_i2s_rx_enabled = false;
     }
     if (s_i2s_tx != NULL) {
         (void)i2s_del_channel(s_i2s_tx);
         s_i2s_tx = NULL;
+        s_i2s_tx_enabled = false;
     }
     return ret;
 }
@@ -1193,7 +1241,13 @@ static esp_codec_dev_handle_t faculty175_spk_codec_init(void)
         .codec_if = es8311_dev,
         .data_if = s_i2s_data_if,
     };
-    return esp_codec_dev_new(&codec_dev_cfg);
+    esp_codec_dev_handle_t codec = esp_codec_dev_new(&codec_dev_cfg);
+    /* PA GPIO is the mute. Closing only retires I2S; ES8311 control on the
+     * shared display/touch bus can wedge when that bus returns NACKs. */
+    if (codec != NULL) {
+        (void)esp_codec_set_disable_when_closed(codec, false);
+    }
+    return codec;
 }
 
 static esp_codec_dev_handle_t faculty175_mic_codec_init(void)
@@ -1220,7 +1274,13 @@ static esp_codec_dev_handle_t faculty175_mic_codec_init(void)
         .codec_if = es7210_dev,
         .data_if = s_i2s_data_if,
     };
-    return esp_codec_dev_new(&codec_dev_cfg);
+    esp_codec_dev_handle_t codec = esp_codec_dev_new(&codec_dev_cfg);
+    /* As with speaker shutdown, the ES7210 mute/disable writes share the
+     * unreliable panel I2C bus. Let close retire RX without a control write. */
+    if (codec != NULL) {
+        (void)esp_codec_set_disable_when_closed(codec, false);
+    }
+    return codec;
 }
 
 static esp_err_t faculty175_es7210_write_reg(uint8_t reg, uint8_t value)
@@ -1440,10 +1500,13 @@ static esp_err_t faculty175_codec_open(bool out, uint32_t hz)
     };
     if (out) {
         ESP_RETURN_ON_ERROR(esp_codec_dev_open(dev, &fs), TAG, "spk open");
+        s_i2s_tx_enabled = true;
         faculty175_es8311_apply_output_route();
         return ESP_OK;
     }
-    return esp_codec_dev_open(dev, &fs);
+    ESP_RETURN_ON_ERROR(esp_codec_dev_open(dev, &fs), TAG, "mic open");
+    s_i2s_rx_enabled = true;
+    return ESP_OK;
 }
 
 static esp_err_t faculty175_audio_prepare_capture_locked(void)
@@ -1460,28 +1523,25 @@ static esp_err_t faculty175_audio_prepare_capture_locked(void)
     return ESP_OK;
 }
 
-static bool faculty175_audio_suspend_capture_locked(void)
-{
-    if (s_mic_open && s_mic_codec != NULL) {
-        (void)esp_codec_dev_close(s_mic_codec);
-        s_mic_open = false;
-        return true;
-    }
-    return false;
-}
-
 static esp_err_t faculty175_audio_restart_tx_locked(void)
 {
     if (s_i2s_tx == NULL) {
         return ESP_ERR_INVALID_STATE;
     }
-    esp_err_t err = i2s_channel_disable(s_i2s_tx);
-    if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
-        return err;
+    esp_err_t err = ESP_OK;
+    if (s_i2s_tx_enabled) {
+        err = i2s_channel_disable(s_i2s_tx);
+        if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
+            return err;
+        }
+        s_i2s_tx_enabled = false;
     }
-    err = i2s_channel_enable(s_i2s_tx);
-    if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
-        return err;
+    if (!s_i2s_tx_enabled) {
+        err = i2s_channel_enable(s_i2s_tx);
+        if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
+            return err;
+        }
+        s_i2s_tx_enabled = true;
     }
     return ESP_OK;
 }
@@ -1491,13 +1551,20 @@ static esp_err_t faculty175_audio_restart_rx_locked(void)
     if (s_i2s_rx == NULL) {
         return ESP_ERR_INVALID_STATE;
     }
-    esp_err_t err = i2s_channel_disable(s_i2s_rx);
-    if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
-        return err;
+    esp_err_t err = ESP_OK;
+    if (s_i2s_rx_enabled) {
+        err = i2s_channel_disable(s_i2s_rx);
+        if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
+            return err;
+        }
+        s_i2s_rx_enabled = false;
     }
-    err = i2s_channel_enable(s_i2s_rx);
-    if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
-        return err;
+    if (!s_i2s_rx_enabled) {
+        err = i2s_channel_enable(s_i2s_rx);
+        if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
+            return err;
+        }
+        s_i2s_rx_enabled = true;
     }
     return ESP_OK;
 }
@@ -1513,7 +1580,15 @@ static esp_err_t faculty175_audio_write_mono_from_stereo(const int16_t *samples,
         return ESP_ERR_INVALID_SIZE;
     }
 
-    const TickType_t ticks = pdMS_TO_TICKS(timeout_ms == 0 ? 200 : timeout_ms);
+    /* I2S is written in small chunks, but the caller's timeout is for the
+     * complete PCM buffer. Reusing the full timeout for every chunk can hold
+     * the shared capture/playback mutex for minutes when TX stalls. Allow the
+     * expected playback duration plus one bounded stall window. */
+    const uint32_t rate_hz = s_spk_rate_hz == 0 ? FACULTY175_AUDIO_RATE : s_spk_rate_hz;
+    const uint32_t stall_ms = timeout_ms == 0 ? 200u : timeout_ms;
+    const uint64_t playback_ms = ((uint64_t)(sample_count / 2u) * 1000u + rate_hz - 1u) / rate_hz;
+    const uint64_t budget_ms = playback_ms + stall_ms;
+    const int64_t deadline_us = esp_timer_get_time() + (int64_t)(budget_ms * 1000u);
     int16_t mono[256];
     const size_t frame_count = sample_count / 2u;
     for (size_t base = 0; base < frame_count; base += 256u) {
@@ -1525,12 +1600,22 @@ static esp_err_t faculty175_audio_write_mono_from_stereo(const int16_t *samples,
         }
         const size_t bytes = frames * sizeof(int16_t);
         size_t written = 0;
+        const int64_t remaining_us = deadline_us - esp_timer_get_time();
+        if (remaining_us <= 0) {
+            ESP_LOGW(TAG, "spk i2s deadline at frame %u/%u", (unsigned)base, (unsigned)frame_count);
+            return ESP_ERR_TIMEOUT;
+        }
+        TickType_t ticks = pdMS_TO_TICKS((uint32_t)((remaining_us + 999) / 1000));
+        if (ticks == 0) ticks = 1;
         const esp_err_t err = i2s_channel_write(s_i2s_tx, mono, bytes, &written, ticks);
         if (err != ESP_OK) {
+            ESP_LOGW(TAG, "spk i2s write failed frame=%u/%u err=%s",
+                     (unsigned)base, (unsigned)frame_count, esp_err_to_name(err));
             return err;
         }
         if (written != bytes) {
-            ESP_LOGW(TAG, "spk i2s short write %u/%u", (unsigned)written, (unsigned)bytes);
+            ESP_LOGW(TAG, "spk i2s short write frame=%u/%u bytes=%u/%u",
+                     (unsigned)base, (unsigned)frame_count, (unsigned)written, (unsigned)bytes);
             return ESP_ERR_TIMEOUT;
         }
     }
@@ -1616,6 +1701,7 @@ static int32_t faculty175_audio_probe_peak(void)
     if (esp_codec_dev_open(s_mic_codec, &fs) != ESP_OK) {
         return 0;
     }
+    s_i2s_rx_enabled = true;
     (void)esp_codec_dev_set_in_gain(s_mic_codec, 30.0f);
 
     int16_t frame[320 * FACULTY175_ES7210_CHANNELS];
@@ -1635,6 +1721,7 @@ static int32_t faculty175_audio_probe_peak(void)
         }
     }
     esp_codec_dev_close(s_mic_codec);
+    s_i2s_rx_enabled = false;
     s_mic_open = false;
     return read_ok ? peak : 0;
 }
@@ -1691,7 +1778,9 @@ static esp_err_t faculty175_audio_init(void)
     gpio_hold_dis(FACULTY175_PA_GPIO);
     g_faculty175_boot_last_err = gpio_config(&pa_cfg);
     ESP_RETURN_ON_ERROR(g_faculty175_boot_last_err, TAG, "pa gpio");
-    gpio_set_level(FACULTY175_PA_GPIO, 1);
+    /* Leave the class-D amplifier disconnected until the first PCM block has
+     * opened the codec and primed I2S with silence. */
+    gpio_set_level(FACULTY175_PA_GPIO, 0);
 
     g_faculty175_boot_stage = 0xae46;
     s_spk_codec = faculty175_spk_codec_init();
@@ -1979,7 +2068,14 @@ esp_err_t faculty175_board_init(void)
      * scan mode and cannot be left in a diagnostic/sleep mode by bring-up.
      */
     if (i2c_ready) {
-        (void)faculty175_touch_init();
+        esp_lcd_panel_io_i2c_config_t touch_io_cfg = ESP_LCD_TOUCH_IO_I2C_CST9217_CONFIG();
+        touch_io_cfg.scl_speed_hz = 100000;
+        esp_err_t touch_io_err = esp_lcd_new_panel_io_i2c(s_i2c_bus, &touch_io_cfg, &s_touch_panel_io);
+        if (touch_io_err != ESP_OK) {
+            ESP_LOGW(TAG, "touch panel I/O init failed: %s", esp_err_to_name(touch_io_err));
+        }
+        /* Touch setup is deferred to app_main, after the display/audio board
+         * init has returned and all shared reset traffic has stopped. */
     } else {
         ESP_LOGW(TAG, "touch init skipped: shared I2C unavailable");
     }
@@ -2133,6 +2229,9 @@ static esp_err_t faculty175_audio_read_standard(int16_t *samples,
         samples[i] = (int16_t)sample;
     }
 
+    /* Keep reading while TTS plays. The output reference is removed by AEC;
+     * zeroing the whole mic frame here also erased a user who spoke over the
+     * tail of playback, leaving VAD with no chance to start that turn. */
     faculty175_aec_process(samples, sample_count);
     faculty175_noise_suppress(samples, sample_count);
     if (out_read != NULL) {
@@ -2482,13 +2581,16 @@ esp_err_t faculty175_audio_write_pcm(const int16_t *samples, size_t sample_count
         return ESP_ERR_TIMEOUT;
     }
 
+    const TickType_t write_started = xTaskGetTickCount();
+    ESP_LOGI(TAG, "spk PCM start samples=%u open=%d", (unsigned)sample_count, s_spk_open ? 1 : 0);
     esp_err_t err = ESP_OK;
     bool opened_speaker = false;
-    faculty175_audio_set_speaker_pa_level(true);
-    /* ES7210 (RX) and ES8311 (TX) sit on separate I2S channels and separate
-     * codec chips: playout must NOT close capture. Closing it here whipsawed
-     * duplex audio (contract §8 mic+TTS concurrent) — every TX chunk killed
-     * the reader, and every read reopened the codec. */
+    if (!s_spk_open) {
+        /* Keep the external amplifier off while the codec and I2S clock settle. */
+        faculty175_audio_set_speaker_pa_level(false);
+    }
+    /* ES7210 capture and ES8311 playback use separate I2S channels and codec
+     * chips. Keep capture live during playback for full-duplex voice. */
     if (!s_spk_open) {
         err = faculty175_codec_open(true, s_spk_rate_hz);
         if (err != ESP_OK) {
@@ -2516,24 +2618,73 @@ esp_err_t faculty175_audio_write_pcm(const int16_t *samples, size_t sample_count
         }
     }
 
+    if (opened_speaker || !s_speaker_pa_active) {
+        /* Prime the DAC with silence before connecting the class-D amplifier.
+         * This avoids exposing codec startup/clock transients as speaker clicks. */
+        static const int16_t silence_stereo[512] = {0};
+        err = faculty175_audio_write_mono_from_stereo(silence_stereo,
+                                                       sizeof(silence_stereo) / sizeof(silence_stereo[0]),
+                                                       timeout_ms);
+        if (err != ESP_OK) {
+            ESP_LOGE(TAG, "spk silence prime: %s", esp_err_to_name(err));
+            goto out;
+        }
+        faculty175_audio_set_speaker_pa_level(true);
+        vTaskDelay(pdMS_TO_TICKS(8));
+    }
+
     faculty175_aec_push_reference(samples, sample_count);
 out:
-    /* Release the reconfiguration mutex BEFORE the blocking I2S write: the
-     * always-on USB-VAD capture loop reacquires s_audio_read_mux every ~10 ms,
-     * and holding it across a blocking TX write livelocks playout against the
-     * reader (BLE TTS ring froze mid-stream). The lock guards open/restart;
-     * steady-state streaming needs no lock. */
+    if (err != ESP_OK) {
+        /* A failed TX setup must not leave the amplifier enabled. */
+        faculty175_audio_set_speaker_pa_level(false);
+        if (s_spk_open) {
+            (void)esp_codec_dev_close(s_spk_codec);
+            s_spk_open = false;
+            s_i2s_tx_enabled = false;
+        }
+    }
     if (s_audio_read_mux != NULL) {
         xSemaphoreGive(s_audio_read_mux);
     }
     if (err == ESP_OK) {
         err = faculty175_audio_write_mono_from_stereo(samples, sample_count, timeout_ms);
     }
+    if (err != ESP_OK) {
+        faculty175_audio_set_speaker_pa_level(false);
+    }
+    ESP_LOGI(TAG, "spk PCM done samples=%u ms=%u err=%s",
+             (unsigned)sample_count,
+             (unsigned)pdTICKS_TO_MS(xTaskGetTickCount() - write_started),
+             esp_err_to_name(err));
     return err;
+}
+
+esp_err_t faculty175_board_test_tone(uint32_t duration_ms)
+{
+    if (!s_audio_ready) return ESP_ERR_INVALID_STATE;
+    if (duration_ms < 200) duration_ms = 200;
+    if (duration_ms > 2000) duration_ms = 2000;
+    int16_t tone[320];
+    const uint32_t total = (FACULTY175_AUDIO_RATE * duration_ms) / 1000;
+    const float amplitude = 12000.0f;
+    for (uint32_t base = 0; base < total; base += 320) {
+        const uint32_t count = (total - base) < 320 ? (total - base) : 320;
+        for (uint32_t i = 0; i < count; ++i) {
+            tone[i] = (int16_t)(amplitude * sinf(2.0f * (float)M_PI * 660.0f * (float)(base + i) /
+                                                 (float)FACULTY175_AUDIO_RATE));
+        }
+        esp_err_t err = faculty175_audio_write_pcm(tone, count, 1000);
+        if (err != ESP_OK) return err;
+    }
+    return ESP_OK;
 }
 
 esp_err_t faculty175_audio_reset_speaker(uint32_t timeout_ms)
 {
+    const int64_t reset_started_us = esp_timer_get_time();
+    ESP_LOGI(TAG, "spk reset enter timeout=%u open=%d mux=%p",
+             (unsigned)timeout_ms, s_spk_open ? 1 : 0, (void *)s_audio_read_mux);
     if (s_spk_codec == NULL) {
         return ESP_ERR_INVALID_STATE;
     }
@@ -2542,11 +2693,20 @@ esp_err_t faculty175_audio_reset_speaker(uint32_t timeout_ms)
         ESP_LOGW(TAG, "spk reset mutex timeout open=%d", s_spk_open ? 1 : 0);
         return ESP_ERR_TIMEOUT;
     }
-    (void)esp_codec_dev_close(s_spk_codec);
-    s_spk_open = false;
+    ESP_LOGI(TAG, "spk reset locked open=%d", s_spk_open ? 1 : 0);
+    if (s_spk_open) {
+        /* Let queued PCM drain, then gate the class-D amplifier. Keep the
+         * codec and TX channel open: esp_codec_dev_close() disables the codec
+         * over the shared I2C bus, which can stall when the display/touch
+         * devices are NACKing. The mic uses the paired full-duplex I2S RX
+         * channel, so it can be reopened for the automatic reply window. */
+        vTaskDelay(pdMS_TO_TICKS(24));
+        faculty175_audio_set_speaker_pa_level(false);
+    }
     if (s_audio_read_mux != NULL) {
         xSemaphoreGive(s_audio_read_mux);
     }
+    ESP_LOGI(TAG, "spk reset done ms=%u", (unsigned)((esp_timer_get_time() - reset_started_us) / 1000));
     return ESP_OK;
 }
 
@@ -2564,6 +2724,7 @@ esp_err_t faculty175_audio_reset_capture(uint32_t timeout_ms)
     if (s_mic_open) {
         (void)esp_codec_dev_close(s_mic_codec);
         s_mic_open = false;
+        s_i2s_rx_enabled = false;
     }
     esp_err_t err = faculty175_codec_open(false, FACULTY175_AUDIO_RATE);
     if (err == ESP_OK) {
@@ -2588,21 +2749,58 @@ esp_err_t faculty175_audio_set_sample_rate(uint32_t hz)
     if (s_spk_codec == NULL || s_mic_codec == NULL) {
         return ESP_ERR_INVALID_STATE;
     }
+    if (s_audio_read_mux != NULL &&
+        xSemaphoreTake(s_audio_read_mux, pdMS_TO_TICKS(5000)) != pdTRUE) {
+        ESP_LOGW(TAG, "audio rate change mutex timeout hz=%u", (unsigned)hz);
+        return ESP_ERR_TIMEOUT;
+    }
+    ESP_LOGI(TAG, "audio rate change begin hz=%u", (unsigned)hz);
     if (hz == 0) {
         hz = FACULTY175_AUDIO_RATE;
     }
-    (void)esp_codec_dev_close(s_spk_codec);
-    s_spk_open = false;
-    (void)esp_codec_dev_close(s_mic_codec);
-    s_mic_open = false;
+    if (s_spk_open) {
+        vTaskDelay(pdMS_TO_TICKS(8));
+    }
+    faculty175_audio_set_speaker_pa_level(false);
+    if (s_spk_open) {
+        ESP_LOGI(TAG, "audio rate close speaker begin");
+        (void)esp_codec_dev_close(s_spk_codec);
+        ESP_LOGI(TAG, "audio rate close speaker done");
+        s_spk_open = false;
+        s_i2s_tx_enabled = false;
+    }
+    if (s_mic_open) {
+        ESP_LOGI(TAG, "audio rate close microphone begin");
+        (void)esp_codec_dev_close(s_mic_codec);
+        ESP_LOGI(TAG, "audio rate close microphone done");
+        s_mic_open = false;
+        s_i2s_rx_enabled = false;
+    }
     faculty175_aec_reset(hz);
-    ESP_RETURN_ON_ERROR(faculty175_i2s_set_rate(hz), TAG, "i2s rate");
+    ESP_LOGI(TAG, "audio rate reconfigure I2S begin hz=%u", (unsigned)hz);
+    esp_err_t err = faculty175_i2s_set_rate(hz);
+    ESP_LOGI(TAG, "audio rate reconfigure I2S done hz=%u err=%s", (unsigned)hz, esp_err_to_name(err));
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "audio rate I2S configure failed hz=%u: %s", (unsigned)hz, esp_err_to_name(err));
+        goto out;
+    }
     s_spk_rate_hz = hz;
     s_spk_open = false;
-    ESP_RETURN_ON_ERROR(faculty175_codec_open(false, hz), TAG, "mic open");
+    ESP_LOGI(TAG, "audio rate open microphone begin hz=%u", (unsigned)hz);
+    err = faculty175_codec_open(false, hz);
+    ESP_LOGI(TAG, "audio rate open microphone done hz=%u err=%s", (unsigned)hz, esp_err_to_name(err));
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "audio rate microphone open failed hz=%u: %s", (unsigned)hz, esp_err_to_name(err));
+        goto out;
+    }
     s_mic_open = true;
     faculty175_mic_apply_capture_config();
-    return ESP_OK;
+out:
+    if (s_audio_read_mux != NULL) {
+        xSemaphoreGive(s_audio_read_mux);
+    }
+    ESP_LOGI(TAG, "audio rate change done hz=%u err=%s", (unsigned)hz, esp_err_to_name(err));
+    return err;
 }
 
 void faculty175_audio_set_speaker_mute(bool mute)
@@ -2614,16 +2812,19 @@ void faculty175_audio_set_speaker_mute(bool mute)
         s_aec_ref_active_until_us = 0;
         portEXIT_CRITICAL(&s_aec_mux);
     }
-    faculty175_audio_set_speaker_pa_level(!mute);
-    if (s_spk_codec != NULL) {
-        (void)esp_codec_dev_set_out_mute(s_spk_codec, mute);
-    }
+    /* The class-D amplifier is the authoritative mute while the speaker
+     * codec is closed. Calling ES8311 mute in that state can block in its
+     * I2C control path and wedge the STT worker before capture begins. */
+    /* PA GPIO is the mute path. Avoid codec mute writes here: ES8311 control
+     * shares a bus with the display/touch controller and can wedge audio. */
+    faculty175_audio_set_speaker_pa_level(!mute && s_spk_open);
 }
 
 void faculty175_audio_set_speaker_pa_level(bool enabled)
 {
     gpio_set_direction(FACULTY175_PA_GPIO, GPIO_MODE_OUTPUT);
     gpio_set_level(FACULTY175_PA_GPIO, enabled ? 1 : 0);
+    s_speaker_pa_active = enabled;
 }
 
 void faculty175_audio_set_speaker_volume(uint8_t volume)
@@ -2650,23 +2851,29 @@ esp_err_t faculty175_audio_prepare_deep_sleep(uint32_t timeout_ms)
     if (s_spk_open && s_spk_codec != NULL) {
         (void)esp_codec_dev_close(s_spk_codec);
         s_spk_open = false;
+        s_i2s_tx_enabled = false;
     }
     if (s_mic_open && s_mic_codec != NULL) {
         (void)esp_codec_dev_close(s_mic_codec);
         s_mic_open = false;
+        s_i2s_rx_enabled = false;
     }
 
     esp_err_t result = ESP_OK;
-    if (s_i2s_tx != NULL) {
+    if (s_i2s_tx != NULL && s_i2s_tx_enabled) {
         const esp_err_t err = i2s_channel_disable(s_i2s_tx);
         if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
             result = err;
+        } else {
+            s_i2s_tx_enabled = false;
         }
     }
-    if (s_i2s_rx != NULL) {
+    if (s_i2s_rx != NULL && s_i2s_rx_enabled) {
         const esp_err_t err = i2s_channel_disable(s_i2s_rx);
         if (err != ESP_OK && err != ESP_ERR_INVALID_STATE && result == ESP_OK) {
             result = err;
+        } else {
+            s_i2s_rx_enabled = false;
         }
     }
     faculty175_audio_set_speaker_pa_level(false);

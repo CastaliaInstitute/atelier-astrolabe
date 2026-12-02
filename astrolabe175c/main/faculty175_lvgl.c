@@ -1,6 +1,7 @@
 #include "faculty175_lvgl.h"
 
 #include <math.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
@@ -108,12 +109,17 @@ static lv_obj_t *s_native_cards[5];
 static lv_obj_t *s_moon_screen;
 static lv_obj_t *s_moon_image;
 static lv_obj_t *s_moon_fallback_disk;
-static lv_obj_t *s_moon_fallback_shadow;
+static lv_obj_t *s_moon_phase_shadow;
 static lv_obj_t *s_moon_fallback_craters[9];
 static lv_obj_t *s_moon_phase_marker;
-static lv_obj_t *s_moon_day_ticks[28];
-static lv_point_precise_t s_moon_day_tick_points[28][2];
+static int32_t s_moon_phase_marker_x = INT32_MIN;
+static int32_t s_moon_phase_marker_y = INT32_MIN;
 static uint16_t *s_moon_pixels;
+static uint16_t *s_moon_phase_pixels[2];
+static lv_image_dsc_t s_moon_phase_textures[2];
+static int s_moon_active_phase_buffer = -1;
+static float s_moon_rendered_phase;
+static bool s_moon_rendered_phase_valid;
 static bool s_moon_texture_loaded;
 static bool s_moon_storage_checked;
 static bool s_moon_storage_ready;
@@ -862,155 +868,99 @@ static lv_obj_t *make_arc_ring(lv_obj_t *parent, int32_t size, uint32_t color, i
     return arc;
 }
 
-static double rev360(double x)
-{
-    x = fmod(x, 360.0);
-    if (x < 0.0) {
-        x += 360.0;
-    }
-    return x;
-}
-
-static double deg_to_rad(double deg)
-{
-    return deg * (M_PI / 180.0);
-}
-
-static double rad_to_deg(double rad)
-{
-    return rad * (180.0 / M_PI);
-}
-
-static void ecliptic_to_equatorial(double lon_deg, double lat_deg, double *ra_deg, double *dec_deg)
-{
-    const double eps = deg_to_rad(23.4393);
-    const double lon = deg_to_rad(lon_deg);
-    const double lat = deg_to_rad(lat_deg);
-    const double sin_dec = sin(lat) * cos(eps) + cos(lat) * sin(eps) * sin(lon);
-    const double y = sin(lon) * cos(eps) - tan(lat) * sin(eps);
-    const double x = cos(lon);
-    if (ra_deg != NULL) {
-        *ra_deg = rev360(rad_to_deg(atan2(y, x)));
-    }
-    if (dec_deg != NULL) {
-        *dec_deg = rad_to_deg(asin(sin_dec));
-    }
-}
-
-static double local_sidereal_deg(double jd, double lon_deg)
-{
-    const double t = (jd - 2451545.0) / 36525.0;
-    return rev360(280.46061837 + 360.98564736629 * (jd - 2451545.0) + 0.000387933 * t * t -
-                  t * t * t / 38710000.0 + lon_deg);
-}
-
-static void sun_rect_and_mean(double d, double *lon_deg, double *ls_deg, double *ms_deg)
-{
-    const double w = 282.9404 + 4.70935e-5 * d;
-    const double e = 0.016709 - 1.151e-9 * d;
-    double m = rev360(356.0470 + 0.9856002585 * d);
-    const double ls = rev360(w + m);
-    const double mr = deg_to_rad(m);
-    double e_anom = rev360(m + rad_to_deg(e * sin(mr) * (1.0 + e * cos(mr))));
-    const double er = deg_to_rad(e_anom);
-    const double xv = cos(er) - e;
-    const double yv = sin(er) * sqrt(1.0 - e * e);
-    const double v = rad_to_deg(atan2(yv, xv));
-    if (lon_deg != NULL) {
-        *lon_deg = rev360(v + w);
-    }
-    if (ls_deg != NULL) {
-        *ls_deg = ls;
-    }
-    if (ms_deg != NULL) {
-        *ms_deg = m;
-    }
-}
-
-static void moon_lon_lat(double d, double ls_deg, double ms_deg, double *lon_deg, double *lat_deg)
-{
-    double n = rev360(125.1228 - 0.0529538083 * d);
-    const double i = 5.1454;
-    double w_m = rev360(318.0634 + 0.1643573223 * d);
-    const double a = 60.2666;
-    const double e = 0.054900;
-    double m = rev360(115.3654 + 13.0649929509 * d);
-    double e_anom = m + rad_to_deg(e * sin(deg_to_rad(m)) * (1.0 + e * cos(deg_to_rad(m))));
-    for (int iter = 0; iter < 6; ++iter) {
-        const double er = deg_to_rad(e_anom);
-        const double delta = (e_anom - rad_to_deg(e * sin(er)) - m) / (1.0 - e * cos(er));
-        e_anom -= delta;
-        if (fabs(delta) < 1e-6) {
-            break;
-        }
-    }
-    const double er = deg_to_rad(rev360(e_anom));
-    const double xv = a * (cos(er) - e);
-    const double yv = a * sqrt(1.0 - e * e) * sin(er);
-    const double v = rad_to_deg(atan2(yv, xv));
-    const double r = sqrt(xv * xv + yv * yv);
-    const double nr = deg_to_rad(n);
-    const double ir = deg_to_rad(i);
-    const double vw = deg_to_rad(v + w_m);
-    const double xe = r * (cos(nr) * cos(vw) - sin(nr) * sin(vw) * cos(ir));
-    const double ye = r * (sin(nr) * cos(vw) + cos(nr) * sin(vw) * cos(ir));
-    const double ze = r * sin(vw) * sin(ir);
-    double lon = rev360(rad_to_deg(atan2(ye, xe)));
-    const double lm = rev360(n + w_m + m);
-    const double d_moon = rev360(lm - rev360(ls_deg));
-    const double f = rev360(lm - n);
-    lon = rev360(lon - 1.274 * sin(deg_to_rad(m - 2.0 * d_moon)) +
-                 0.658 * sin(deg_to_rad(2.0 * d_moon)) - 0.186 * sin(deg_to_rad(ms_deg)));
-    if (lon_deg != NULL) {
-        *lon_deg = lon;
-    }
-    if (lat_deg != NULL) {
-        *lat_deg = rad_to_deg(atan2(ze, sqrt(xe * xe + ye * ye))) +
-                   0.173 * sin(deg_to_rad(f - 2.0 * d_moon));
-    }
-}
-
 static float moon_phase_fraction(uint32_t anim_ms)
 {
-    time_t epoch = astrolabe_time_valid() ? astrolabe_time_now() : (time_t)(947182440 + (anim_ms % 2551443u));
-    const double jd = ((double)epoch / 86400.0) + 2440587.5;
-    const double d = jd - 2451543.5;
-    double sun_lon = 0.0;
-    double ls = 0.0;
-    double ms = 0.0;
-    sun_rect_and_mean(d, &sun_lon, &ls, &ms);
-    double moon_lon = 0.0;
-    double moon_lat = 0.0;
-    moon_lon_lat(d, ls, ms, &moon_lon, &moon_lat);
-
-    faculty175_location_settings_t loc = {};
-    if (faculty175_location_settings_load(&loc) == ESP_OK && loc.valid) {
-        double moon_ra = 0.0;
-        double moon_dec = 0.0;
-        ecliptic_to_equatorial(moon_lon, moon_lat, &moon_ra, &moon_dec);
-        const double lst = local_sidereal_deg(jd, loc.lon_deg);
-        const double ha = deg_to_rad(rev360(lst - moon_ra));
-        const double lat = deg_to_rad(loc.lat_deg);
-        const double dec = deg_to_rad(moon_dec);
-        const double altitude = asin(sin(lat) * sin(dec) + cos(lat) * cos(dec) * cos(ha));
-        const double parallax_deg = 0.9507 * cos(altitude);
-        moon_lon = rev360(moon_lon - parallax_deg * sin(ha) * cos(lat));
-    }
-
-    return (float)(rev360(moon_lon - sun_lon) / 360.0);
+    return faculty175_cycle_lunar_phase(anim_ms);
 }
 
-static void moon_render_shadow(float phase)
+static void moon_render_shadow(float phase, uint32_t anim_ms)
 {
-    /*
-     * The terrain is a full-panel RGB565 image.  Rebuilding a second
-     * full-panel image when the Moon screen is entered makes LVGL redraw the
-     * entire 466x466 surface at the same time the panel is being switched.
-     * On the 1.75C this can leave a partially transferred first frame.  Keep
-     * the terrain immutable; the perimeter phase marker is the live phase
-     * indication and updates without repainting the terrain.
-     */
-    (void)phase;
+    if (s_moon_pixels == NULL || s_moon_phase_pixels[0] == NULL || s_moon_phase_pixels[1] == NULL) {
+        if (s_moon_phase_shadow != NULL) {
+            const float angle = phase * 6.28318530718f;
+            const float direction = phase < 0.5f ? -1.0f : 1.0f;
+            const int32_t offset = (int32_t)lrintf(direction * 146.0f * (1.0f - cosf(angle)));
+            lv_obj_align(s_moon_phase_shadow, LV_ALIGN_CENTER, offset, 0);
+        }
+        return;
+    }
+
+    if (s_moon_rendered_phase_valid) {
+        float delta = fabsf(phase - s_moon_rendered_phase);
+        delta = fminf(delta, 1.0f - delta);
+        if (delta < 0.00025f) {
+            return;
+        }
+    }
+
+    const int32_t next_buffer = (s_moon_active_phase_buffer + 1) % 2;
+    uint16_t *dst = s_moon_phase_pixels[next_buffer];
+    faculty175_location_settings_t observer = {};
+    const bool has_observer = faculty175_location_settings_get_cached(&observer) == ESP_OK && observer.valid;
+    /* The demo has historically been used around Denver/Monument. Use that
+     * latitude until the companion supplies an explicit observer location. */
+    const double latitude = has_observer ? observer.lat_deg : 39.7392;
+    const double longitude = has_observer ? observer.lon_deg : -104.9903;
+    float sun_x = 0.0f;
+    float sun_y = 0.0f;
+    float sun_z = 1.0f;
+    faculty175_cycle_lunar_sun_vector(anim_ms,
+                                     latitude,
+                                     longitude,
+                                     &sun_x,
+                                     &sun_y,
+                                     &sun_z);
+    const float old_light_len = sqrtf(0.58f * 0.58f + 0.28f * 0.28f + 0.76f * 0.76f);
+    const float old_lx = -0.58f / old_light_len;
+    const float old_ly = -0.28f / old_light_len;
+    const float old_lz = 0.76f / old_light_len;
+    for (int32_t y = 0; y < FACULTY175_LCD_H; ++y) {
+        const float ny = 2.0f * ((float)y + 0.5f) / (float)FACULTY175_LCD_H - 1.0f;
+        for (int32_t x = 0; x < FACULTY175_LCD_W; ++x) {
+            const size_t i = (size_t)y * FACULTY175_LCD_W + (size_t)x;
+            const float nx = 2.0f * ((float)x + 0.5f) / (float)FACULTY175_LCD_W - 1.0f;
+            const float r2 = nx * nx + ny * ny;
+            if (r2 >= 1.0f) {
+                dst[i] = 0;
+                continue;
+            }
+            const float nz = sqrtf(1.0f - r2);
+            const float old_dot = nx * old_lx + ny * old_ly + nz * old_lz;
+            const float old_shade = 0.58f + 0.42f * fmaxf(0.0f, old_dot);
+            const float illumination = nx * sun_x + ny * sun_y + nz * sun_z;
+            /* Keep the Sun-driven terminator, with a narrow twilight blend
+             * and Earthshine so the unlit lunar surface retains detail. */
+            const float twilight = fminf(1.0f, fmaxf(0.0f, (illumination + 0.012f) / 0.024f));
+            const float direct_light = twilight * twilight * (3.0f - 2.0f * twilight);
+            /* Very dim reflected light keeps the lunar texture barely visible
+             * through the night-side shadow. */
+            const float earthshine = 0.10f;
+            const float spherical_falloff = 0.76f + 0.24f * nz;
+            const float new_shade = (earthshine + (1.0f - earthshine) * direct_light) *
+                                    spherical_falloff;
+            const uint16_t src = s_moon_pixels[i];
+            const float gray = (float)((src >> 5) & 0x3fu) * (255.0f / 63.0f);
+            const float base = fminf(255.0f, fmaxf(0.0f, gray * new_shade / old_shade));
+            const float night = 1.0f - direct_light;
+            const uint8_t red = (uint8_t)fminf(255.0f, base * (1.0f - 0.025f * night));
+            const uint8_t green = (uint8_t)fminf(255.0f, base * (1.0f - 0.005f * night));
+            const uint8_t blue = (uint8_t)fminf(255.0f, base * (1.0f + 0.045f * night));
+            dst[i] = (uint16_t)(((uint16_t)(red >> 3) << 11) |
+                                ((uint16_t)(green >> 2) << 5) |
+                                (uint16_t)(blue >> 3));
+        }
+    }
+
+    s_moon_phase_textures[next_buffer] = s_moon_texture;
+    s_moon_phase_textures[next_buffer].data = (const uint8_t *)dst;
+    s_moon_active_phase_buffer = next_buffer;
+    s_moon_rendered_phase = phase;
+    s_moon_rendered_phase_valid = true;
+    if (s_moon_image != NULL) {
+        lv_image_set_src(s_moon_image, &s_moon_phase_textures[next_buffer]);
+        lv_obj_invalidate(s_moon_image);
+    }
+
 }
 
 static bool moon_storage_ready(void)
@@ -1089,6 +1039,17 @@ static bool moon_texture_load(void)
         .reserved = NULL,
         .reserved_2 = NULL,
     };
+    const size_t phase_bytes = expected;
+    for (int i = 0; i < 2; ++i) {
+        s_moon_phase_pixels[i] = heap_caps_malloc(phase_bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    }
+    if (s_moon_phase_pixels[0] == NULL || s_moon_phase_pixels[1] == NULL) {
+        for (int i = 0; i < 2; ++i) {
+            heap_caps_free(s_moon_phase_pixels[i]);
+            s_moon_phase_pixels[i] = NULL;
+        }
+        ESP_LOGW(TAG, "moon phase buffers unavailable; using fallback shadow overlay");
+    }
     ESP_LOGI(TAG, "moon texture loaded from SPIFFS RGB565 (%u bytes)", (unsigned)expected);
     return true;
 }
@@ -1096,30 +1057,6 @@ static bool moon_texture_load(void)
 bool faculty175_lvgl_preload_moon_texture(void)
 {
     return moon_texture_load();
-}
-
-static void create_moon_day_ticks(lv_obj_t *parent)
-{
-    const int32_t cx = FACULTY175_LCD_W / 2;
-    const int32_t cy = FACULTY175_LCD_H / 2;
-    for (int i = 0; i < 28; ++i) {
-        const float a = ((float)i / 28.0f) * 6.28318530718f - 1.57079632679f;
-        const bool week = (i % 7) == 0;
-        const int inner = week ? 209 : 213;
-        const int outer = 219;
-        s_moon_day_tick_points[i][0].x = (lv_value_precise_t)(cx + (int32_t)lrintf(cosf(a) * (float)inner));
-        s_moon_day_tick_points[i][0].y = (lv_value_precise_t)(cy + (int32_t)lrintf(sinf(a) * (float)inner));
-        s_moon_day_tick_points[i][1].x = (lv_value_precise_t)(cx + (int32_t)lrintf(cosf(a) * (float)outer));
-        s_moon_day_tick_points[i][1].y = (lv_value_precise_t)(cy + (int32_t)lrintf(sinf(a) * (float)outer));
-        s_moon_day_ticks[i] = lv_line_create(parent);
-        lv_obj_clear_flag(s_moon_day_ticks[i], LV_OBJ_FLAG_CLICKABLE);
-        lv_obj_clear_flag(s_moon_day_ticks[i], LV_OBJ_FLAG_SCROLLABLE);
-        lv_obj_set_style_line_width(s_moon_day_ticks[i], week ? 2 : 1, 0);
-        lv_obj_set_style_line_rounded(s_moon_day_ticks[i], true, 0);
-        lv_obj_set_style_line_color(s_moon_day_ticks[i], lv_color_hex(week ? 0xded8c8 : 0x8a9098), 0);
-        lv_obj_set_style_line_opa(s_moon_day_ticks[i], week ? 150 : 82, 0);
-        lv_line_set_points(s_moon_day_ticks[i], s_moon_day_tick_points[i], 2);
-    }
 }
 
 static void moon_update_phase_overlay(float phase)
@@ -1131,12 +1068,11 @@ static void moon_update_phase_overlay(float phase)
         const int32_t size = lv_obj_get_width(s_moon_phase_marker);
         const int32_t x = cx + (int32_t)lrintf(cosf(a) * 216.0f) - size / 2;
         const int32_t y = cy + (int32_t)lrintf(sinf(a) * 216.0f) - size / 2;
-        lv_obj_align(s_moon_phase_marker, LV_ALIGN_TOP_LEFT, x, y);
-    }
-    if (s_moon_fallback_shadow != NULL) {
-        const int32_t x = (int32_t)lrintf(-78.0f + phase * 156.0f);
-        lv_obj_align(s_moon_fallback_shadow, LV_ALIGN_CENTER, x, 0);
-        lv_obj_set_style_bg_opa(s_moon_fallback_shadow, 238, 0);
+        if (x != s_moon_phase_marker_x || y != s_moon_phase_marker_y) {
+            lv_obj_set_pos(s_moon_phase_marker, x, y);
+            s_moon_phase_marker_x = x;
+            s_moon_phase_marker_y = y;
+        }
     }
 }
 
@@ -1166,20 +1102,20 @@ static void create_moon_screen(void)
             s_moon_fallback_craters[i] = make_circle(s_moon_screen, crater_pos[i][2], 0x858a90, 92);
             lv_obj_align(s_moon_fallback_craters[i], LV_ALIGN_CENTER, crater_pos[i][0], crater_pos[i][1]);
         }
-        s_moon_fallback_shadow = make_circle(s_moon_screen, 292, 0x020308, 238);
-        lv_obj_center(s_moon_fallback_shadow);
     }
-    create_moon_day_ticks(s_moon_screen);
+    if (s_moon_phase_pixels[0] == NULL || s_moon_phase_pixels[1] == NULL) {
+        s_moon_phase_shadow = make_circle(s_moon_screen, 292, 0x222a38, 180);
+        lv_obj_center(s_moon_phase_shadow);
+    }
     /* A glyph avoids sending even this small marker through LVGL's rounded
      * border/arc path when the Moon screen becomes active. */
     s_moon_phase_marker = lv_label_create(s_moon_screen);
+    s_moon_phase_marker_x = INT32_MIN;
+    s_moon_phase_marker_y = INT32_MIN;
     lv_obj_remove_style_all(s_moon_phase_marker);
     lv_label_set_text(s_moon_phase_marker, "*");
     lv_obj_set_style_text_color(s_moon_phase_marker, lv_color_hex(0xeee8d4), 0);
     lv_obj_set_style_text_font(s_moon_phase_marker, LV_FONT_DEFAULT, 0);
-    for (int i = 0; i < 28; ++i) {
-        lv_obj_move_foreground(s_moon_day_ticks[i]);
-    }
     lv_obj_move_foreground(s_moon_phase_marker);
     add_lunasay_settings_gear(s_moon_screen);
 }
@@ -1192,13 +1128,12 @@ static bool draw_moon(uint32_t anim_ms)
     if (s_moon_screen == NULL) {
         return false;
     }
+    const float phase = moon_phase_fraction(anim_ms);
+    moon_render_shadow(phase, anim_ms);
+    moon_update_phase_overlay(phase);
     if (lv_screen_active() != s_moon_screen) {
         lv_screen_load(s_moon_screen);
     }
-
-    const float phase = moon_phase_fraction(anim_ms);
-    moon_render_shadow(phase);
-    moon_update_phase_overlay(phase);
 
     lvgl_tick(16);
     lv_timer_handler();

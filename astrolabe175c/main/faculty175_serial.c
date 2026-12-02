@@ -1199,6 +1199,14 @@ static bool handle_audio_command(const char *line)
     args = parse_serial_arg(args, sub, sizeof(sub));
     (void)parse_serial_arg(args, arg, sizeof(arg));
 
+    if (strcasecmp(sub, "test") == 0) {
+        unsigned duration = arg[0] != '\0' ? (unsigned)strtoul(arg, NULL, 10) : 700u;
+        const esp_err_t err = faculty175_board_test_tone(duration);
+        printf("audio: tone %s\n", esp_err_to_name(err));
+        fflush(stdout);
+        return true;
+    }
+
     if (sub[0] == '\0' || strcasecmp(sub, "status") == 0 || strcasecmp(sub, "ns") == 0 ||
         strcasecmp(sub, "noise") == 0) {
         if (arg[0] != '\0') {
@@ -1230,6 +1238,7 @@ static bool handle_audio_command(const char *line)
 
     if (strcasecmp(sub, "help") == 0) {
         printf("audio commands:\n");
+        printf("  audio test [duration_ms]\n");
         printf("  audio status\n");
         printf("  audio ns [on|off|reset]\n");
         fflush(stdout);
@@ -1356,7 +1365,7 @@ static bool handle_gesture_command(const char *line)
     }
 
     const bool ok = faculty175_gesture_inject(kind, FACULTY175_LCD_W / 2, FACULTY175_LCD_H / 2, value);
-    printf("gesture: inject %s\n", ok ? "ESP_OK" : "ESP_FAIL");
+    printf("gesture: inject %s\n", ok ? "ESP_OK" : "ESP_ERR_INVALID_STATE");
     fflush(stdout);
     return true;
 }
@@ -1381,7 +1390,7 @@ static bool handle_button_command(const char *line)
          * control models pressing the speaker control in the Wi-Fi/PWA tour.
          */
         printf("button: tts %s\n",
-               faculty175_request_current_face_tts() ? "ESP_OK" : "ESP_FAIL");
+               faculty175_request_lunasay_lunar_tts() ? "ESP_OK" : "ESP_FAIL");
     } else {
         printf("button commands:\n");
         printf("  button press\n");
@@ -1421,9 +1430,17 @@ static bool handle_tts_command(const char *line)
     } else if (strcasecmp(sub, "status") == 0) {
         char reason[128];
         const bool ready = faculty175_voice_config_ready(reason, sizeof(reason));
-        printf("tts: status ready=%s playback=%s reason=%s\n",
+        faculty175_face_tts_status_t face_tts = {};
+        faculty175_qa_voice_status_t qa = {};
+        faculty175_face_tts_status(&face_tts);
+        faculty175_qa_voice_status(&qa);
+        printf("tts: status ready=%s playback=%s reading=%s reading_slug=%s reading_seq=%u qa=%s reason=%s\n",
                ready ? "yes" : "no",
                faculty175_voice_tts_playback_busy() ? "busy" : "idle",
+               face_tts.busy ? "busy" : "idle",
+               face_tts.slug[0] != '\0' ? face_tts.slug : "-",
+               (unsigned)face_tts.sequence,
+               qa.busy ? "busy" : "idle",
                reason);
     } else if (*sub == '\0' || strcasecmp(sub, "face") == 0 || strcasecmp(sub, "read") == 0) {
         const bool ok = faculty175_request_current_face_tts();
@@ -1722,6 +1739,14 @@ static bool handle_time_command(const char *line)
     sub = sub != NULL ? sub + 1 : "";
     while (*sub == ' ') {
         ++sub;
+    }
+    if (strcasecmp(sub, "test") == 0 || strncasecmp(sub, "test ", 5) == 0) {
+        unsigned duration = 700;
+        (void)sscanf(sub + 4, "%u", &duration);
+        const esp_err_t err = faculty175_board_test_tone(duration);
+        printf("audio: tone %s\n", esp_err_to_name(err));
+        fflush(stdout);
+        return true;
     }
     if (*sub == '\0' || strcasecmp(sub, "status") == 0) {
         print_time_status();

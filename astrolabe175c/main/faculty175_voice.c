@@ -14,6 +14,7 @@
 #include "esp_rom_sys.h"
 #include "esp_spiffs.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "mbedtls/base64.h"
 #include "minimp3.h"
@@ -43,7 +44,6 @@ static const char *TAG = "faculty175_voice";
 #define VOICE_STREAM_CT "application/vnd.astrolabe.voice-stream"
 #define VOICE_SPOOL_BASE "/voice"
 #define VOICE_SPOOL_PARTITION "voice_spool"
-#define VOICE_SPOOL_PATH VOICE_SPOOL_BASE "/voice-turn.pcm"
 #define VOICE_TTS_PATH VOICE_SPOOL_BASE "/voice-reply.mp3"
 #define VOICE_HEAP_MIN_INTERNAL_FREE (1024)
 #define VOICE_HEAP_MIN_INTERNAL_FREE_STT_FINISH (1024)
@@ -51,7 +51,6 @@ static const char *TAG = "faculty175_voice";
 #define VOICE_HEAP_MIN_PSRAM_FREE (512 * 1024)
 #define VOICE_STREAM_CHUNK_BYTES 1024
 #define VOICE_PCM_CAPTURE_MAX_BYTES (15 * 16000 * sizeof(int16_t))
-#define VOICE_FLASH_WRITE_BUFFER_BYTES 4096
 #define VOICE_MP3_STREAM_BUFFER_BYTES (24 * 1024)
 #define VOICE_FLASH_READ_BOUNCE_BYTES 4096
 #define VOICE_PLAY_TASK_TIMEOUT_MS 30000
@@ -63,6 +62,11 @@ static const char *TAG = "faculty175_voice";
 EXT_RAM_BSS_ATTR static uint8_t s_voice_mp3_stream_buf[VOICE_MP3_STREAM_BUFFER_BYTES];
 EXT_RAM_BSS_ATTR static uint8_t s_voice_http_chunk[VOICE_STREAM_CHUNK_BYTES];
 EXT_RAM_BSS_ATTR static int16_t s_voice_mp3_pcm[MINIMP3_MAX_SAMPLES_PER_FRAME * 2];
+/* Keep several decoded frames queued per I2S write so decoding and flash
+ * reads cannot starve the speaker DMA between 24 ms MP3 frames. */
+#define VOICE_PLAYBACK_BATCH_FRAMES 32
+EXT_RAM_BSS_ATTR static int16_t s_voice_mp3_playback_pcm[
+    MINIMP3_MAX_SAMPLES_PER_FRAME * 2 * VOICE_PLAYBACK_BATCH_FRAMES];
 EXT_RAM_BSS_ATTR static mp3dec_t s_voice_mp3_dec;
 
 typedef struct {
@@ -70,11 +74,8 @@ typedef struct {
     size_t pcm_bytes;
     uint8_t *pcm_buf;
     size_t pcm_cap;
-    uint8_t *spool_buf;
     char *meta_json;
     size_t meta_len;
-    FILE *spool;
-    char spool_path[64];
     char faculty_slug[64];
     char faculty_name[96];
 } faculty175_voice_stream_t;
@@ -90,11 +91,73 @@ typedef struct {
     size_t off;
     size_t bytes_in;
     size_t decoded_frames;
+    size_t playback_batch_samples;
     esp_err_t err;
 } faculty175_tts_speaker_stream_state_t;
 
 EXT_RAM_BSS_ATTR static faculty175_tts_speaker_stream_state_t s_tts_speaker_stream = {};
 static volatile bool s_tts_playback_busy;
+static StaticSemaphore_t s_tts_playback_lock_storage;
+static SemaphoreHandle_t s_tts_playback_lock;
+static portMUX_TYPE s_tts_playback_lock_init_mux = portMUX_INITIALIZER_UNLOCKED;
+static bool s_tts_playback_lock_initializing;
+static char s_voice_last_error[384];
+
+/* MP3 decode state and the PCM staging buffers above are shared by every TTS
+ * entry point. A face reading and a conversational reply can arrive from
+ * different tasks, so serialize the entire decode/play/restore transaction. */
+static esp_err_t voice_tts_playback_lock(uint32_t wait_ms)
+{
+    SemaphoreHandle_t lock = NULL;
+    bool initialize = false;
+    for (;;) {
+        portENTER_CRITICAL(&s_tts_playback_lock_init_mux);
+        lock = s_tts_playback_lock;
+        if (lock == NULL && !s_tts_playback_lock_initializing) {
+            s_tts_playback_lock_initializing = true;
+            initialize = true;
+        }
+        portEXIT_CRITICAL(&s_tts_playback_lock_init_mux);
+
+        if (lock != NULL) {
+            break;
+        }
+        if (initialize) {
+            lock = xSemaphoreCreateMutexStatic(&s_tts_playback_lock_storage);
+            portENTER_CRITICAL(&s_tts_playback_lock_init_mux);
+            s_tts_playback_lock = lock;
+            s_tts_playback_lock_initializing = false;
+            portEXIT_CRITICAL(&s_tts_playback_lock_init_mux);
+            if (lock == NULL) {
+                return ESP_ERR_NO_MEM;
+            }
+            break;
+        }
+        vTaskDelay(1);
+    }
+
+    const TickType_t wait_ticks = pdMS_TO_TICKS(wait_ms == 0 ? 30000u : wait_ms);
+    if (xSemaphoreTake(lock, wait_ticks) != pdTRUE) {
+        FACULTY175_LOG_STAGE_W(TAG, "tts", "playback serialization timeout after %ums", (unsigned)wait_ms);
+        return ESP_ERR_TIMEOUT;
+    }
+    s_tts_playback_busy = true;
+    return ESP_OK;
+}
+
+static void voice_tts_playback_unlock(void)
+{
+    s_tts_playback_busy = false;
+    if (s_tts_playback_lock != NULL) {
+        (void)xSemaphoreGive(s_tts_playback_lock);
+    }
+}
+
+void faculty175_voice_last_error(char *out, size_t out_cap)
+{
+    if (out == NULL || out_cap == 0) return;
+    strlcpy(out, s_voice_last_error, out_cap);
+}
 
 static esp_err_t voice_set_decoder_playback_rate(uint32_t decoder_rate_hz,
                                                   uint32_t *playback_rate_hz)
@@ -106,6 +169,7 @@ static esp_err_t voice_set_decoder_playback_rate(uint32_t decoder_rate_hz,
         return ESP_OK;
     }
 
+    FACULTY175_LOG_STAGE(TAG, "tts", "playback rate begin=%u Hz", (unsigned)decoder_rate_hz);
     const esp_err_t err = faculty175_audio_set_sample_rate(decoder_rate_hz);
     if (err != ESP_OK) {
         FACULTY175_LOG_STAGE_W(TAG,
@@ -140,9 +204,75 @@ static esp_err_t voice_restore_capture_rate(uint32_t playback_rate_hz)
     return faculty175_audio_reset_capture(1000);
 }
 
+static esp_err_t voice_playback_batch_append(int16_t *batch,
+                                              size_t batch_capacity_samples,
+                                              size_t *batch_samples,
+                                              const int16_t *pcm,
+                                              int samples,
+                                              int channels,
+                                              bool flush)
+{
+    if (batch == NULL || batch_samples == NULL || (pcm == NULL && !flush)) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (samples > 0) {
+        if (channels != 1 && channels != 2) {
+            return ESP_ERR_INVALID_ARG;
+        }
+        const size_t needed = (size_t)samples * 2u;
+        if (needed > batch_capacity_samples - *batch_samples) {
+            return ESP_ERR_INVALID_SIZE;
+        }
+        if (channels == 1) {
+            for (int i = 0; i < samples; ++i) {
+                batch[*batch_samples + (size_t)i * 2u] = pcm[i];
+                batch[*batch_samples + (size_t)i * 2u + 1u] = pcm[i];
+            }
+        } else {
+            memcpy(batch + *batch_samples, pcm, needed * sizeof(*batch));
+        }
+        *batch_samples += needed;
+    }
+
+    if (*batch_samples >= batch_capacity_samples || (flush && *batch_samples > 0)) {
+        const uint32_t write_start_ms = faculty175_log_ms();
+        FACULTY175_LOG_STAGE(TAG,
+                             "tts",
+                             "PCM batch start samples=%u flush=%d",
+                             (unsigned)*batch_samples,
+                             flush ? 1 : 0);
+        const esp_err_t err = faculty175_audio_write_pcm(batch, *batch_samples, 1000);
+        FACULTY175_LOG_STAGE(TAG,
+                             "tts",
+                             "PCM batch done samples=%u ms=%u err=%s",
+                             (unsigned)*batch_samples,
+                             (unsigned)(faculty175_log_ms() - write_start_ms),
+                             esp_err_to_name(err));
+        if (err != ESP_OK) {
+            return err;
+        }
+        *batch_samples = 0;
+    }
+    return ESP_OK;
+}
+
 static uint32_t voice_internal_free(void)
 {
     return (uint32_t)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+}
+
+static size_t voice_mp3_next_sync(const uint8_t *data, size_t start, size_t len)
+{
+    if (data == NULL || start >= len) {
+        return len;
+    }
+    for (size_t i = start + 1u; i + 1u < len; ++i) {
+        if (data[i] == 0xffu && (data[i + 1u] & 0xe0u) == 0xe0u) {
+            return i;
+        }
+    }
+    /* Keep a possible 0xff sync prefix at the end for the next read. */
+    return len > start ? len - 1u : len;
 }
 
 static uint32_t voice_internal_largest(void)
@@ -333,6 +463,22 @@ esp_err_t faculty175_voice_clear_lunasay_reading_history(void)
             snprintf(path,
                      sizeof(path),
                      VOICE_SPOOL_BASE "/lunasay-d%u-%s.mp3",
+                     slot,
+                     slugs[i]);
+            if (remove(path) != 0 && errno != ENOENT) {
+                result = ESP_FAIL;
+            }
+            snprintf(path,
+                     sizeof(path),
+                     VOICE_SPOOL_BASE "/lunasay-v2-d%u-%s.mp3",
+                     slot,
+                     slugs[i]);
+            if (remove(path) != 0 && errno != ENOENT) {
+                result = ESP_FAIL;
+            }
+            snprintf(path,
+                     sizeof(path),
+                     VOICE_SPOOL_BASE "/lunasay-v4-d%u-%s.mp3",
                      slot,
                      slugs[i]);
             if (remove(path) != 0 && errno != ENOENT) {
@@ -643,11 +789,7 @@ static esp_err_t http_set_supabase_headers(esp_http_client_handle_t client)
 
 static void stream_buffer_reset(void)
 {
-    if (s_stream.spool != NULL) {
-        fclose(s_stream.spool);
-    }
     free(s_stream.pcm_buf);
-    free(s_stream.spool_buf);
     free(s_stream.meta_json);
     memset(&s_stream, 0, sizeof(s_stream));
 }
@@ -729,12 +871,12 @@ static esp_err_t read_http_body(esp_http_client_handle_t client, int status, uin
         *out_len = 0;
     }
     if (status < 200 || status >= 300) {
-        char err_body[160] = {};
+        char err_body[640] = {};
         const int err_read = esp_http_client_read(client, err_body, (int)sizeof(err_body) - 1);
         if (err_read > 0) {
             err_body[err_read] = '\0';
-            char clipped[96];
-            faculty175_log_clip(clipped, sizeof(clipped), err_body, 80);
+            char clipped[384];
+            faculty175_log_clip(clipped, sizeof(clipped), err_body, 360);
             FACULTY175_LOG_STAGE_W(TAG, "pipeline", "HTTP %d err=%s", status, clipped);
         } else {
             FACULTY175_LOG_STAGE_W(TAG, "pipeline", "HTTP %d (no body)", status);
@@ -794,8 +936,11 @@ static esp_err_t read_http_body_to_file(esp_http_client_handle_t client,
                                         int status,
                                         const char *path,
                                         const faculty175_voice_tts_stream_t *stream,
+                                        faculty175_voice_result_t *result,
                                         size_t *out_len)
 {
+    if (result != NULL) result->error[0] = '\0';
+    s_voice_last_error[0] = '\0';
     if (out_len != NULL) {
         *out_len = 0;
     }
@@ -804,13 +949,19 @@ static esp_err_t read_http_body_to_file(esp_http_client_handle_t client,
     if (!spool && !callback) {
         return ESP_ERR_INVALID_ARG;
     }
+    if (result != NULL) result->error[0] = '\0';
+    s_voice_last_error[0] = '\0';
     if (status < 200 || status >= 300) {
-        char err_body[160] = {};
+        char err_body[640] = {};
         const int err_read = esp_http_client_read(client, err_body, (int)sizeof(err_body) - 1);
         if (err_read > 0) {
             err_body[err_read] = '\0';
-            char clipped[96];
-            faculty175_log_clip(clipped, sizeof(clipped), err_body, 80);
+            if (result != NULL) {
+                snprintf(result->error, sizeof(result->error), "HTTP %d: %.300s", status, err_body);
+                strlcpy(s_voice_last_error, result->error, sizeof(s_voice_last_error));
+            }
+            char clipped[384];
+            faculty175_log_clip(clipped, sizeof(clipped), err_body, 360);
             FACULTY175_LOG_STAGE_W(TAG, "pipeline", "HTTP %d err=%s", status, clipped);
         } else {
             FACULTY175_LOG_STAGE_W(TAG, "pipeline", "HTTP %d (no body)", status);
@@ -822,6 +973,8 @@ static esp_err_t read_http_body_to_file(esp_http_client_handle_t client,
     if (spool) {
         f = fopen(path, "wb");
         if (f == NULL) {
+            strlcpy(s_voice_last_error, "TTS flash spool open failed", sizeof(s_voice_last_error));
+            if (result != NULL) strlcpy(result->error, s_voice_last_error, sizeof(result->error));
             return ESP_FAIL;
         }
     }
@@ -829,6 +982,8 @@ static esp_err_t read_http_body_to_file(esp_http_client_handle_t client,
     while (true) {
         const int read = esp_http_client_read(client, (char *)s_voice_http_chunk, (int)sizeof(s_voice_http_chunk));
         if (read < 0) {
+            strlcpy(s_voice_last_error, "HTTP body read failed", sizeof(s_voice_last_error));
+            if (result != NULL) strlcpy(result->error, s_voice_last_error, sizeof(result->error));
             if (f != NULL) {
                 fclose(f);
             }
@@ -839,6 +994,8 @@ static esp_err_t read_http_body_to_file(esp_http_client_handle_t client,
         }
         if (f != NULL) {
             if (fwrite(s_voice_http_chunk, 1, (size_t)read, f) != (size_t)read) {
+                strlcpy(s_voice_last_error, "TTS flash spool write failed", sizeof(s_voice_last_error));
+                if (result != NULL) strlcpy(result->error, s_voice_last_error, sizeof(result->error));
                 fclose(f);
                 return ESP_FAIL;
             }
@@ -846,6 +1003,8 @@ static esp_err_t read_http_body_to_file(esp_http_client_handle_t client,
         if (callback) {
             const esp_err_t cb_err = stream->on_mp3_chunk(s_voice_http_chunk, (size_t)read, stream->user);
             if (cb_err != ESP_OK) {
+                snprintf(s_voice_last_error, sizeof(s_voice_last_error), "TTS playback stream failed: %s", esp_err_to_name(cb_err));
+                if (result != NULL) strlcpy(result->error, s_voice_last_error, sizeof(result->error));
                 if (f != NULL) {
                     fclose(f);
                 }
@@ -854,6 +1013,8 @@ static esp_err_t read_http_body_to_file(esp_http_client_handle_t client,
         }
         total += (size_t)read;
         if (total > TTS_MP3_MAX_BYTES) {
+            strlcpy(s_voice_last_error, "TTS response exceeds firmware size limit", sizeof(s_voice_last_error));
+            if (result != NULL) strlcpy(result->error, s_voice_last_error, sizeof(result->error));
             if (f != NULL) {
                 fclose(f);
             }
@@ -867,6 +1028,8 @@ static esp_err_t read_http_body_to_file(esp_http_client_handle_t client,
         fclose(f);
     }
     if (total < 64) {
+        strlcpy(s_voice_last_error, "TTS response body too short", sizeof(s_voice_last_error));
+        if (result != NULL) strlcpy(result->error, s_voice_last_error, sizeof(result->error));
         return ESP_ERR_INVALID_SIZE;
     }
     if (out_len != NULL) {
@@ -1102,7 +1265,7 @@ static esp_err_t post_collect_file(const char *url,
     }
 
     size_t total = 0;
-    ret = read_http_body_to_file(client, status, path, stream, &total);
+    ret = read_http_body_to_file(client, status, path, stream, result, &total);
     esp_http_client_close(client);
     esp_http_client_cleanup(client);
     voice_log_heap("voice-http-done");
@@ -1129,28 +1292,23 @@ static esp_err_t write_all(esp_http_client_handle_t client, const void *data, si
     return ESP_OK;
 }
 
-static esp_err_t post_collect_voice_file(const char *url,
-                                         const char *meta_json,
-                                         size_t meta_len,
-                                         const char *pcm_path,
-                                         size_t pcm_len,
-                                         const faculty175_voice_tts_stream_t *stream,
-                                         int *out_status,
-                                         faculty175_voice_result_t *result)
+static esp_err_t post_collect_voice_memory(const char *url,
+                                           const char *meta_json,
+                                           size_t meta_len,
+                                           const uint8_t *pcm_data,
+                                           size_t pcm_len,
+                                           const faculty175_voice_tts_stream_t *stream,
+                                           int *out_status,
+                                           faculty175_voice_result_t *result)
 {
     if (out_status != NULL) {
         *out_status = 0;
     }
-    if (url == NULL || meta_json == NULL || meta_len == 0 || pcm_path == NULL || pcm_len == 0 || result == NULL) {
+    if (url == NULL || meta_json == NULL || meta_len == 0 || pcm_data == NULL || pcm_len == 0 || result == NULL) {
         return ESP_ERR_INVALID_ARG;
     }
     if (!faculty175_voice_heap_ready("voice-post")) {
         return ESP_ERR_NO_MEM;
-    }
-
-    FILE *pcm = fopen(pcm_path, "rb");
-    if (pcm == NULL) {
-        return ESP_ERR_NOT_FOUND;
     }
 
     faculty175_screen_http_stop();
@@ -1168,7 +1326,6 @@ static esp_err_t post_collect_voice_file(const char *url,
     };
     esp_http_client_handle_t client = esp_http_client_init(&config);
     if (client == NULL) {
-        fclose(pcm);
         (void)faculty175_screen_http_start(NULL);
         return ESP_FAIL;
     }
@@ -1181,7 +1338,6 @@ static esp_err_t post_collect_voice_file(const char *url,
     const size_t body_len = 4 + meta_len + pcm_len;
     esp_err_t ret = esp_http_client_open(client, body_len);
     if (ret != ESP_OK) {
-        fclose(pcm);
         esp_http_client_cleanup(client);
         (void)faculty175_screen_http_start(NULL);
         return ret;
@@ -1198,20 +1354,14 @@ static esp_err_t post_collect_voice_file(const char *url,
         ret = write_all(client, meta_json, meta_len);
     }
 
-    while (ret == ESP_OK) {
-        const size_t n = fread(s_voice_http_chunk, 1, sizeof(s_voice_http_chunk), pcm);
-        if (n > 0) {
-            ret = write_all(client, s_voice_http_chunk, n);
-        }
-        if (n < sizeof(s_voice_http_chunk)) {
-            if (ferror(pcm)) {
-                ret = ESP_FAIL;
-            }
-            break;
-        }
+    size_t pcm_offset = 0;
+    while (ret == ESP_OK && pcm_offset < pcm_len) {
+        const size_t remain = pcm_len - pcm_offset;
+        const size_t chunk = remain > 4096u ? 4096u : remain;
+        ret = write_all(client, pcm_data + pcm_offset, chunk);
+        pcm_offset += ret == ESP_OK ? chunk : 0;
         vTaskDelay(1);
     }
-    fclose(pcm);
 
     if (ret != ESP_OK) {
         esp_http_client_close(client);
@@ -1233,7 +1383,7 @@ static esp_err_t post_collect_voice_file(const char *url,
     const char *spool_path = stream != NULL && stream->spool_path != NULL && stream->spool_path[0] != '\0'
                                  ? stream->spool_path
                                  : VOICE_TTS_PATH;
-    ret = read_http_body_to_file(client, status, spool_path, stream, &total);
+    ret = read_http_body_to_file(client, status, spool_path, stream, result, &total);
     esp_http_client_close(client);
     esp_http_client_cleanup(client);
     voice_log_heap("voice-stt-http-done");
@@ -1779,6 +1929,7 @@ bool faculty175_voice_stt_stream_is_open(void)
 
 esp_err_t faculty175_voice_stt_stream_open(const faculty175_voice_stt_stream_config_t *config)
 {
+    FACULTY175_LOG_STAGE(TAG, "stream", "STT stream open begin");
     const esp_err_t config_err = voice_require_config("stream");
     if (config_err != ESP_OK) {
         return config_err;
@@ -1786,10 +1937,12 @@ esp_err_t faculty175_voice_stt_stream_open(const faculty175_voice_stt_stream_con
     if (s_stream.open) {
         faculty175_voice_stt_stream_close();
     }
+    FACULTY175_LOG_STAGE(TAG, "stream", "STT stream storage mount begin");
     esp_err_t err = voice_spiffs_mount();
     if (err != ESP_OK) {
         return err;
     }
+    FACULTY175_LOG_STAGE(TAG, "stream", "STT stream storage mount done");
 
     const char *face = config != NULL ? config->face : NULL;
     const char *faculty_slug = config != NULL ? config->faculty_slug : NULL;
@@ -1810,21 +1963,6 @@ esp_err_t faculty175_voice_stt_stream_open(const faculty175_voice_stt_stream_con
 
     s_stream.meta_json = meta_json;
     s_stream.meta_len = meta_len;
-    strlcpy(s_stream.spool_path, VOICE_SPOOL_PATH, sizeof(s_stream.spool_path));
-    s_stream.spool = fopen(s_stream.spool_path, "wb");
-    if (s_stream.spool == NULL) {
-        stream_buffer_reset();
-        return ESP_FAIL;
-    }
-    s_stream.spool_buf = heap_caps_malloc(VOICE_FLASH_WRITE_BUFFER_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    if (s_stream.spool_buf == NULL) {
-        stream_buffer_reset();
-        return ESP_ERR_NO_MEM;
-    }
-    if (setvbuf(s_stream.spool, (char *)s_stream.spool_buf, _IOFBF, VOICE_FLASH_WRITE_BUFFER_BYTES) != 0) {
-        stream_buffer_reset();
-        return ESP_FAIL;
-    }
     s_stream.pcm_buf = heap_caps_malloc(VOICE_PCM_CAPTURE_MAX_BYTES,
                                         MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (s_stream.pcm_buf == NULL) {
@@ -1836,8 +1974,8 @@ esp_err_t faculty175_voice_stt_stream_open(const faculty175_voice_stt_stream_con
     s_stream.pcm_bytes = 0;
     strlcpy(s_stream.faculty_slug, active_slug, sizeof(s_stream.faculty_slug));
     strlcpy(s_stream.faculty_name, active_name, sizeof(s_stream.faculty_name));
-    FACULTY175_LOG_STAGE(TAG, "stream", "STT stream open -> %s faculty=%s (%s) heap=%u/%u psram=%u", s_stream.spool_path,
-                   s_stream.faculty_name, s_stream.faculty_slug,
+    FACULTY175_LOG_STAGE(TAG, "stream", "STT capture buffer ready faculty=%s (%s) bytes=%u heap=%u/%u psram=%u",
+                   s_stream.faculty_name, s_stream.faculty_slug, (unsigned)s_stream.pcm_cap,
                    (unsigned)voice_internal_free(), (unsigned)voice_internal_largest(),
                    (unsigned)voice_psram_free());
     return ESP_OK;
@@ -1848,7 +1986,7 @@ esp_err_t faculty175_voice_stt_stream_write(const int16_t *pcm, size_t sample_co
     if (!s_stream.open || pcm == NULL || sample_count == 0) {
         return ESP_ERR_INVALID_STATE;
     }
-    if (s_stream.spool == NULL || s_stream.pcm_buf == NULL) {
+    if (s_stream.pcm_buf == NULL) {
         faculty175_voice_stt_stream_close();
         return ESP_ERR_INVALID_STATE;
     }
@@ -1890,48 +2028,26 @@ esp_err_t faculty175_voice_stt_stream_commit_streaming(const faculty175_voice_tt
         faculty175_voice_stt_stream_close();
         return ESP_ERR_NO_MEM;
     }
-    if (s_stream.spool != NULL) {
-        size_t flushed = 0;
-        while (flushed < s_stream.pcm_bytes) {
-            const size_t remaining = s_stream.pcm_bytes - flushed;
-            const size_t chunk = remaining > 4096u ? 4096u : remaining;
-            if (fwrite(s_stream.pcm_buf + flushed, 1, chunk, s_stream.spool) != chunk) {
-                faculty175_voice_stt_stream_close();
-                return ESP_FAIL;
-            }
-            flushed += chunk;
-            vTaskDelay(1);
-        }
-        if (fflush(s_stream.spool) != 0) {
-            faculty175_voice_stt_stream_close();
-            return ESP_FAIL;
-        }
-        fclose(s_stream.spool);
-        s_stream.spool = NULL;
-        free(s_stream.pcm_buf);
-        s_stream.pcm_buf = NULL;
-        free(s_stream.spool_buf);
-        s_stream.spool_buf = NULL;
-    }
-
     char url[224];
     voice_pipeline_preferred_url(url, sizeof(url));
     const uint32_t t0 = faculty175_log_ms();
-    FACULTY175_LOG_STAGE(TAG, "stream", "POST %s pcm=%uB from flash faculty=%s (%s) heap=%u/%u psram=%u", url,
+    FACULTY175_LOG_STAGE(TAG, "stream", "POST %s pcm=%uB from PSRAM faculty=%s (%s) heap=%u/%u psram=%u", url,
                    (unsigned)s_stream.pcm_bytes, active_name, active_slug, (unsigned)voice_internal_free(),
                    (unsigned)voice_internal_largest(), (unsigned)voice_psram_free());
 
     int status = 0;
-    esp_err_t ret = post_collect_voice_file(url, s_stream.meta_json, s_stream.meta_len, s_stream.spool_path,
-                                            s_stream.pcm_bytes, tts_stream, &status, result);
+    esp_err_t ret = post_collect_voice_memory(url, s_stream.meta_json, s_stream.meta_len,
+                                            (const uint8_t *)s_stream.pcm_buf, s_stream.pcm_bytes,
+                                            tts_stream, &status, result);
     if (voice_should_try_http_fallback(ret, status)) {
         char fallback_url[224];
         if (voice_pipeline_http_fallback_url(fallback_url, sizeof(fallback_url), url)) {
             FACULTY175_LOG_STAGE_W(TAG, "stream", "HTTP fallback POST %s", fallback_url);
             memset(result, 0, sizeof(*result));
             status = 0;
-            ret = post_collect_voice_file(fallback_url, s_stream.meta_json, s_stream.meta_len, s_stream.spool_path,
-                                          s_stream.pcm_bytes, tts_stream, &status, result);
+            ret = post_collect_voice_memory(fallback_url, s_stream.meta_json, s_stream.meta_len,
+                                          (const uint8_t *)s_stream.pcm_buf, s_stream.pcm_bytes,
+                                          tts_stream, &status, result);
         }
     }
     faculty175_voice_stt_stream_close();
@@ -2004,8 +2120,11 @@ esp_err_t faculty175_voice_play_mp3(const uint8_t *mp3, size_t mp3_len)
     }
 
     const uint32_t t0 = faculty175_log_ms();
+    const esp_err_t lock_err = voice_tts_playback_lock(30000u);
+    if (lock_err != ESP_OK) {
+        return lock_err;
+    }
     FACULTY175_LOG_STAGE(TAG, "tts", "play start mp3=%uB", (unsigned)mp3_len);
-    s_tts_playback_busy = true;
     (void)faculty175_audio_reset_speaker(1000);
 
     esp_err_t result = ESP_OK;
@@ -2018,6 +2137,7 @@ esp_err_t faculty175_voice_play_mp3(const uint8_t *mp3, size_t mp3_len)
     bool configured = false;
     uint32_t playback_rate_hz = 0;
     uint32_t frame_index = 0;
+    size_t playback_batch_samples = 0;
     while (offset < mp3_len) {
         memset(&info, 0, sizeof(info));
         const int samples = mp3dec_decode_frame(dec, mp3 + offset, (int)(mp3_len - offset), pcm, &info);
@@ -2043,55 +2163,39 @@ esp_err_t faculty175_voice_play_mp3(const uint8_t *mp3, size_t mp3_len)
         }
         ++frame_index;
         const uint32_t write_start_ms = faculty175_log_ms();
-        if (info.channels == 1) {
-            int16_t *stereo = pcm;
-            for (int i = samples - 1; i >= 0; --i) {
-                stereo[i * 2] = pcm[i];
-                stereo[i * 2 + 1] = pcm[i];
-            }
-            FACULTY175_LOG_STAGE(TAG,
-                                 "tts",
-                                 "play frame=%u off=%u/%u samples=%d ch=1",
-                                 (unsigned)frame_index,
-                                 (unsigned)offset,
-                                 (unsigned)mp3_len,
-                                 samples);
-            const esp_err_t write_err = faculty175_audio_write_pcm(stereo, (size_t)samples * 2, 1000);
-            if (write_err != ESP_OK) {
-                FACULTY175_LOG_STAGE_W(TAG,
-                                       "tts",
-                                       "play frame=%u write failed: %s",
-                                       (unsigned)frame_index,
-                                       esp_err_to_name(write_err));
-                result = write_err;
-                break;
-            }
-        } else {
-            FACULTY175_LOG_STAGE(TAG,
-                                 "tts",
-                                 "play frame=%u off=%u/%u samples=%d ch=%d",
-                                 (unsigned)frame_index,
-                                 (unsigned)offset,
-                                 (unsigned)mp3_len,
-                                 samples,
-                                 info.channels);
-            const esp_err_t write_err = faculty175_audio_write_pcm(pcm, (size_t)samples * 2, 1000);
-            if (write_err != ESP_OK) {
-                FACULTY175_LOG_STAGE_W(TAG,
-                                       "tts",
-                                       "play frame=%u write failed: %s",
-                                       (unsigned)frame_index,
-                                       esp_err_to_name(write_err));
-                result = write_err;
-                break;
-            }
+        const esp_err_t write_err = voice_playback_batch_append(
+            s_voice_mp3_playback_pcm,
+            sizeof(s_voice_mp3_playback_pcm) / sizeof(s_voice_mp3_playback_pcm[0]),
+            &playback_batch_samples,
+            pcm,
+            samples,
+            info.channels,
+            false);
+        if (write_err != ESP_OK) {
+            FACULTY175_LOG_STAGE_W(TAG,
+                                   "tts",
+                                   "play frame=%u batched write failed: %s",
+                                   (unsigned)frame_index,
+                                   esp_err_to_name(write_err));
+            result = write_err;
+            break;
         }
         FACULTY175_LOG_STAGE(TAG,
                              "tts",
-                             "play frame=%u write_ms=%u",
+                             "play frame=%u batch_write_ms=%u",
                              (unsigned)frame_index,
                              (unsigned)(faculty175_log_ms() - write_start_ms));
-        vTaskDelay(1);
+    }
+
+    if (result == ESP_OK) {
+        result = voice_playback_batch_append(s_voice_mp3_playback_pcm,
+                                             sizeof(s_voice_mp3_playback_pcm) /
+                                                 sizeof(s_voice_mp3_playback_pcm[0]),
+                                             &playback_batch_samples,
+                                             NULL,
+                                             0,
+                                             0,
+                                             true);
     }
 
     if (result == ESP_OK && !configured) {
@@ -2107,7 +2211,7 @@ esp_err_t faculty175_voice_play_mp3(const uint8_t *mp3, size_t mp3_len)
                          "play done in %ums err=%s",
                          (unsigned)(faculty175_log_ms() - t0),
                          esp_err_to_name(result));
-    s_tts_playback_busy = false;
+    voice_tts_playback_unlock();
     return result;
 }
 
@@ -2140,21 +2244,41 @@ esp_err_t faculty175_voice_play_mp3_file_sync(const char *path, size_t mp3_len)
         return ESP_ERR_NO_MEM;
     }
 
+    const esp_err_t lock_err = voice_tts_playback_lock(30000u);
+    if (lock_err != ESP_OK) {
+        free(flash_read);
+        fclose(f);
+        return lock_err;
+    }
+
     const uint32_t t0 = faculty175_log_ms();
     FACULTY175_LOG_STAGE(TAG, "tts", "play file start mp3=%uB path=%s", (unsigned)mp3_len, path);
-    s_tts_playback_busy = true;
-    (void)faculty175_audio_reset_speaker(1000);
+    const esp_err_t reset_err = faculty175_audio_reset_speaker(1000);
+    FACULTY175_LOG_STAGE(TAG, "tts", "speaker reset returned %s", esp_err_to_name(reset_err));
 
     mp3dec_t *dec = &s_voice_mp3_dec;
     mp3dec_init(dec);
     mp3dec_frame_info_t info;
     size_t len = 0;
     size_t off = 0;
+    size_t playback_batch_samples = 0;
+    size_t file_bytes_read = 0;
+    size_t decode_iterations = 0;
+    size_t decoded_frames = 0;
     bool eof = false;
     bool configured = false;
     uint32_t playback_rate_hz = 0;
     esp_err_t result = ESP_OK;
+    FACULTY175_LOG_STAGE(TAG, "tts", "speaker reset begin");
     while (true) {
+        if ((uint32_t)(faculty175_log_ms() - t0) > 60000u) {
+            FACULTY175_LOG_STAGE_W(TAG, "tts", "decode deadline mp3=%uB read=%uB frames=%u",
+                                   (unsigned)mp3_len,
+                                   (unsigned)file_bytes_read,
+                                   (unsigned)decoded_frames);
+            result = ESP_ERR_TIMEOUT;
+            break;
+        }
         if (!eof && (len - off) < 4096) {
             if (off > 0 && off < len) {
                 memmove(in, in + off, len - off);
@@ -2168,7 +2292,10 @@ esp_err_t faculty175_voice_play_mp3_file_sync(const char *path, size_t mp3_len)
             const size_t request = room < VOICE_FLASH_READ_BOUNCE_BYTES
                                        ? room
                                        : VOICE_FLASH_READ_BOUNCE_BYTES;
+            FACULTY175_LOG_STAGE(TAG, "tts", "file read begin off=%u len=%u request=%u",
+                                 (unsigned)off, (unsigned)len, (unsigned)request);
             const size_t n = fread(flash_read, 1, request, f);
+            file_bytes_read += n;
             if (n > 0) {
                 memcpy(in + len, flash_read, n);
             }
@@ -2176,24 +2303,40 @@ esp_err_t faculty175_voice_play_mp3_file_sync(const char *path, size_t mp3_len)
             if (n < request) {
                 eof = true;
             }
+            FACULTY175_LOG_STAGE(TAG, "tts", "file read done bytes=%u len=%u eof=%d",
+                                 (unsigned)n, (unsigned)len, eof ? 1 : 0);
         }
         if (off >= len) {
             break;
         }
         memset(&info, 0, sizeof(info));
+        decode_iterations++;
         const int samples = mp3dec_decode_frame(dec, in + off, (int)(len - off), pcm, &info);
         if (info.frame_bytes <= 0) {
             if (eof) {
                 break;
             }
-            if (off == 0 && len == VOICE_MP3_STREAM_BUFFER_BYTES) {
-                off = 1;
+            /* Search sync bytes directly so malformed/ID3 prefixes do not
+             * make minimp3 rescan the entire buffer at every byte offset. */
+            off = voice_mp3_next_sync(in, off, len);
+            if ((decode_iterations & 31u) == 1u) {
+                FACULTY175_LOG_STAGE_W(TAG, "tts", "decoder resync iter=%u off=%u len=%u",
+                                       (unsigned)decode_iterations, (unsigned)off, (unsigned)len);
             }
+            vTaskDelay(1);
             continue;
         }
         off += (size_t)info.frame_bytes;
         if (samples <= 0 || info.hz <= 0) {
             continue;
+        }
+        decoded_frames++;
+        if (decoded_frames == 1u || (decoded_frames & 31u) == 0u) {
+            FACULTY175_LOG_STAGE(TAG, "tts", "decoder progress frames=%u read=%uB off=%u/%u",
+                                 (unsigned)decoded_frames,
+                                 (unsigned)file_bytes_read,
+                                 (unsigned)off,
+                                 (unsigned)len);
         }
         if (playback_rate_hz != (uint32_t)info.hz) {
             result = voice_set_decoder_playback_rate((uint32_t)info.hz, &playback_rate_hz);
@@ -2208,31 +2351,30 @@ esp_err_t faculty175_voice_play_mp3_file_sync(const char *path, size_t mp3_len)
                                   info.channels,
                                   (unsigned)playback_rate_hz);
         }
-        if (info.channels == 1) {
-            /* minimp3 writes mono samples at the beginning of this 2x buffer.
-             * Expand backward in place; offsetting to the second half would
-             * write 2x samples beyond the allocation and corrupt PSRAM heap
-             * metadata during the mic-to-speaker transition. */
-            int16_t *stereo = pcm;
-            for (int i = samples - 1; i >= 0; --i) {
-                stereo[i * 2] = pcm[i];
-                stereo[i * 2 + 1] = pcm[i];
-            }
-            const esp_err_t write_err = faculty175_audio_write_pcm(stereo, (size_t)samples * 2, 1000);
-            if (write_err != ESP_OK) {
-                result = write_err;
-                break;
-            }
-        } else {
-            const esp_err_t write_err = faculty175_audio_write_pcm(pcm, (size_t)samples * 2, 1000);
-            if (write_err != ESP_OK) {
-                result = write_err;
-                break;
-            }
+        const esp_err_t write_err = voice_playback_batch_append(
+            s_voice_mp3_playback_pcm,
+            sizeof(s_voice_mp3_playback_pcm) / sizeof(s_voice_mp3_playback_pcm[0]),
+            &playback_batch_samples,
+            pcm,
+            samples,
+            info.channels,
+            false);
+        if (write_err != ESP_OK) {
+            result = write_err;
+            break;
         }
-        vTaskDelay(1);
     }
 
+    if (result == ESP_OK) {
+        result = voice_playback_batch_append(s_voice_mp3_playback_pcm,
+                                             sizeof(s_voice_mp3_playback_pcm) /
+                                                 sizeof(s_voice_mp3_playback_pcm[0]),
+                                             &playback_batch_samples,
+                                             NULL,
+                                             0,
+                                             0,
+                                             true);
+    }
     fclose(f);
     free(flash_read);
     if (result == ESP_OK && !configured) {
@@ -2242,12 +2384,12 @@ esp_err_t faculty175_voice_play_mp3_file_sync(const char *path, size_t mp3_len)
     if (result == ESP_OK && restore_err != ESP_OK) {
         result = restore_err;
     }
-    s_tts_playback_busy = false;
     FACULTY175_LOG_STAGE(TAG,
                          "tts",
                          "play file done in %ums err=%s",
                          (unsigned)(faculty175_log_ms() - t0),
                          esp_err_to_name(result));
+    voice_tts_playback_unlock();
     return result;
 }
 
@@ -2444,16 +2586,14 @@ static bool tts_stream_decode_available(bool eof)
                                  info.channels,
                                  (unsigned)s_tts_speaker_stream.playback_rate_hz);
         }
-        if (info.channels == 1) {
-            int16_t *stereo = pcm;
-            for (int i = samples - 1; i >= 0; --i) {
-                stereo[i * 2] = pcm[i];
-                stereo[i * 2 + 1] = pcm[i];
-            }
-            s_tts_speaker_stream.err = faculty175_audio_write_pcm(stereo, (size_t)samples * 2, 1000);
-        } else {
-            s_tts_speaker_stream.err = faculty175_audio_write_pcm(pcm, (size_t)samples * 2, 1000);
-        }
+        s_tts_speaker_stream.err = voice_playback_batch_append(
+            s_voice_mp3_playback_pcm,
+            sizeof(s_voice_mp3_playback_pcm) / sizeof(s_voice_mp3_playback_pcm[0]),
+            &s_tts_speaker_stream.playback_batch_samples,
+            pcm,
+            samples,
+            info.channels,
+            false);
         if (s_tts_speaker_stream.err != ESP_OK) {
             FACULTY175_LOG_STAGE_W(TAG,
                                    "tts",
@@ -2463,7 +2603,6 @@ static bool tts_stream_decode_available(bool eof)
             break;
         }
         ++s_tts_speaker_stream.decoded_frames;
-        vTaskDelay(1);
     }
 
     if (s_tts_speaker_stream.off > 0) {
@@ -2482,12 +2621,17 @@ static bool tts_stream_decode_available(bool eof)
 
 esp_err_t faculty175_voice_tts_speaker_stream_begin(void)
 {
+    const esp_err_t lock_err = voice_tts_playback_lock(30000u);
+    if (lock_err != ESP_OK) {
+        return lock_err;
+    }
     memset(&s_tts_speaker_stream, 0, sizeof(s_tts_speaker_stream));
     s_tts_speaker_stream.err = ESP_OK;
     mp3dec_init(&s_voice_mp3_dec);
-    s_tts_playback_busy = true;
+    s_tts_speaker_stream.playback_batch_samples = 0;
     (void)faculty175_audio_reset_speaker(1000);
-    faculty175_audio_set_speaker_mute(false);
+    /* The first PCM write opens/unmutes the codec, primes I2S with silence,
+     * then enables the external speaker amplifier. */
     s_tts_speaker_stream.open = true;
     s_tts_speaker_stream.start_ms = faculty175_log_ms();
     FACULTY175_LOG_STAGE(TAG, "tts", "speaker stream begin");
@@ -2545,6 +2689,16 @@ esp_err_t faculty175_voice_tts_speaker_stream_end(void)
         }
     }
     esp_err_t result = s_tts_speaker_stream.err;
+    if (result == ESP_OK) {
+        result = voice_playback_batch_append(
+            s_voice_mp3_playback_pcm,
+            sizeof(s_voice_mp3_playback_pcm) / sizeof(s_voice_mp3_playback_pcm[0]),
+            &s_tts_speaker_stream.playback_batch_samples,
+            NULL,
+            0,
+            0,
+            true);
+    }
     if (result == ESP_OK && s_tts_speaker_stream.decoded_frames == 0) {
         result = ESP_ERR_INVALID_RESPONSE;
     }
@@ -2554,7 +2708,6 @@ esp_err_t faculty175_voice_tts_speaker_stream_end(void)
     if (result == ESP_OK && restore_err != ESP_OK) {
         result = restore_err;
     }
-    s_tts_playback_busy = false;
     FACULTY175_LOG_STAGE(TAG,
                          "tts",
                          "speaker stream end in %ums bytes=%u frames=%u err=%s",
@@ -2562,5 +2715,6 @@ esp_err_t faculty175_voice_tts_speaker_stream_end(void)
                          (unsigned)s_tts_speaker_stream.bytes_in,
                          (unsigned)s_tts_speaker_stream.decoded_frames,
                          esp_err_to_name(result));
+    voice_tts_playback_unlock();
     return result;
 }

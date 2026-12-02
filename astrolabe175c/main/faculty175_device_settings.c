@@ -5,6 +5,7 @@
 #include <time.h>
 
 #include "nvs.h"
+#include "freertos/FreeRTOS.h"
 
 #include "astrolabe_time.h"
 #include "faculty175_util.h"
@@ -26,6 +27,20 @@ typedef struct {
     uint32_t version;
     faculty175_personal_settings_t settings;
 } personal_blob_t;
+
+static faculty175_location_settings_t s_location_cache;
+static portMUX_TYPE s_location_cache_mux = portMUX_INITIALIZER_UNLOCKED;
+
+static void location_cache_store(const faculty175_location_settings_t *location)
+{
+    portENTER_CRITICAL(&s_location_cache_mux);
+    if (location != NULL) {
+        s_location_cache = *location;
+    } else {
+        memset(&s_location_cache, 0, sizeof(s_location_cache));
+    }
+    portEXIT_CRITICAL(&s_location_cache_mux);
+}
 
 bool faculty175_location_settings_valid(double lat_deg, double lon_deg)
 {
@@ -60,7 +75,19 @@ esp_err_t faculty175_location_settings_load(faculty175_location_settings_t *out)
     out->lon_deg = blob.lon_deg;
     out->updated_epoch = blob.updated_epoch;
     faculty175_strlcpy(out->source, blob.source, sizeof(out->source));
+    location_cache_store(out);
     return ESP_OK;
+}
+
+esp_err_t faculty175_location_settings_get_cached(faculty175_location_settings_t *out)
+{
+    if (out == NULL) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    portENTER_CRITICAL(&s_location_cache_mux);
+    *out = s_location_cache;
+    portEXIT_CRITICAL(&s_location_cache_mux);
+    return out->valid ? ESP_OK : ESP_ERR_INVALID_STATE;
 }
 
 esp_err_t faculty175_location_settings_save(double lat_deg, double lon_deg, const char *source)
@@ -87,6 +114,16 @@ esp_err_t faculty175_location_settings_save(double lat_deg, double lon_deg, cons
         err = nvs_commit(nvs);
     }
     nvs_close(nvs);
+    if (err == ESP_OK) {
+        faculty175_location_settings_t location = {
+            .valid = true,
+            .lat_deg = blob.lat_deg,
+            .lon_deg = blob.lon_deg,
+            .updated_epoch = blob.updated_epoch,
+        };
+        faculty175_strlcpy(location.source, blob.source, sizeof(location.source));
+        location_cache_store(&location);
+    }
     return err;
 }
 

@@ -27,6 +27,7 @@ typedef struct {
 } faculty175_personal_settings_t;
 
 esp_err_t faculty175_location_settings_load(faculty175_location_settings_t *out);
+esp_err_t faculty175_location_settings_get_cached(faculty175_location_settings_t *out);
 esp_err_t faculty175_location_settings_save(double lat_deg, double lon_deg, const char *source);
 bool faculty175_location_settings_valid(double lat_deg, double lon_deg);
 esp_err_t faculty175_personal_settings_load(faculty175_personal_settings_t *out);

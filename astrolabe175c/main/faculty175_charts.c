@@ -29,6 +29,8 @@
 #define CHARTS_KEY_PRIMARY "primary"
 #define CHARTS_KEY_ACTIVE "active"
 #define CHARTS_KEY_SEEDED "fam_seed4"
+#define CHARTS_KEY_LUNASAY_DEMO_SEEDED "luna_demo_v1"
+#define CHARTS_KEY_LUNASAY_FAMILY_SEEDED "luna_fam_v1"
 #define CHARTS_KEY_REPO_PATH "repo_path"
 #define CHARTS_KEY_REPO_SYNC "repo_sync"
 #define CASTALIA_NVS_NS "castalia"
@@ -203,6 +205,43 @@ static const faculty175_birth_chart_t k_family_profiles[] = {
         .valid = true,
     },
 };
+#else
+/* The explicitly authorized LunaSay demo profile. Seed only an empty primary
+ * chart slot; any chart already saved in NVRAM remains owner-controlled. */
+static const faculty175_birth_chart_t k_lunasay_demo_primary = {
+    .name = "Camille St Martin",
+    .role = FACULTY175_CHART_ROLE_SELF,
+    .year = 1983,
+    .month = 9,
+    .day = 23,
+    .hour = 12,
+    .minute = 0,
+    .lat_deg = 42.9814f,
+    .lon_deg = -70.9478f,
+    .tz_offset_sec = -4 * 3600,
+    .place = "Exeter, NH",
+    .valid = true,
+};
+static const faculty175_birth_chart_t k_lunasay_demo_family[] = {
+    {
+        .name = "Daniel McShan", .role = FACULTY175_CHART_ROLE_HUSBAND,
+        .year = 1972, .month = 5, .day = 6, .hour = 12, .minute = 0,
+        .lat_deg = 30.4383f, .lon_deg = -84.2807f, .tz_offset_sec = -4 * 3600,
+        .place = "Tallahassee, FL", .valid = true,
+    },
+    {
+        .name = "Finn", .role = FACULTY175_CHART_ROLE_CHILD,
+        .year = 2024, .month = 4, .day = 30, .hour = 12, .minute = 0,
+        .lat_deg = 39.0917f, .lon_deg = -104.8728f, .tz_offset_sec = -6 * 3600,
+        .place = "Monument, CO", .valid = true,
+    },
+    {
+        .name = "Aleia", .role = FACULTY175_CHART_ROLE_CHILD,
+        .year = 2025, .month = 5, .day = 4, .hour = 12, .minute = 0,
+        .lat_deg = 39.0917f, .lon_deg = -104.8728f, .tz_offset_sec = -6 * 3600,
+        .place = "Monument, CO", .valid = true,
+    },
+};
 #endif
 
 static bool chart_sane(const faculty175_birth_chart_t *b)
@@ -357,6 +396,9 @@ static faculty175_chart_role_t parse_role(const char *role)
     }
     if (strcasecmp(role, "child") == 0 || strcasecmp(role, "kid") == 0) {
         return FACULTY175_CHART_ROLE_CHILD;
+    }
+    if (strcasecmp(role, "husband") == 0) {
+        return FACULTY175_CHART_ROLE_HUSBAND;
     }
     return FACULTY175_CHART_ROLE_PARTNER;
 }
@@ -1010,19 +1052,74 @@ int faculty175_charts_profile_count(void)
 
 void faculty175_charts_ensure_family_seed(void)
 {
+    nvs_handle_t nvs;
+    /* Once boot has hydrated the chart cache, callers only need the in-RAM
+     * profiles. In particular, the voice transport task can run from PSRAM,
+     * where NVS reads are unsafe while the flash cache is disabled. */
     portENTER_CRITICAL(&s_chart_cache_mux);
     const bool cache_ready = s_chart_cache_ready;
     portEXIT_CRITICAL(&s_chart_cache_mux);
     if (cache_ready) {
         return;
     }
-    nvs_handle_t nvs;
+#if defined(ASTROLABE_FORCE_VARIANT_LUNASAY)
+    /* Provision the user-approved Camille demo chart once, even if an earlier
+     * LunaSay build already marked the generic family seed complete. */
+    uint8_t demo_seeded = 0;
+    if (nvs_open(CHARTS_NVS_NS, NVS_READWRITE, &nvs) == ESP_OK) {
+        (void)nvs_get_u8(nvs, CHARTS_KEY_LUNASAY_DEMO_SEEDED, &demo_seeded);
+        nvs_close(nvs);
+    }
+    if (demo_seeded == 0) {
+        const esp_err_t seed_err = faculty175_charts_save_primary(&k_lunasay_demo_primary);
+        if (seed_err == ESP_OK && nvs_open(CHARTS_NVS_NS, NVS_READWRITE, &nvs) == ESP_OK) {
+            (void)nvs_set_u8(nvs, CHARTS_KEY_LUNASAY_DEMO_SEEDED, 1);
+            (void)nvs_commit(nvs);
+            nvs_close(nvs);
+            ESP_LOGI(TAG, "provisioned approved LunaSay demo primary chart");
+            charts_cache_reload_from_nvs();
+            return;
+        }
+        ESP_LOGW(TAG, "LunaSay demo chart NVRAM provisioning failed: %s", esp_err_to_name(seed_err));
+    }
+
+    uint8_t family_seeded = 0;
+    if (nvs_open(CHARTS_NVS_NS, NVS_READWRITE, &nvs) == ESP_OK) {
+        (void)nvs_get_u8(nvs, CHARTS_KEY_LUNASAY_FAMILY_SEEDED, &family_seeded);
+        nvs_close(nvs);
+    }
+    if (family_seeded == 0) {
+        esp_err_t seed_err = ESP_OK;
+        for (size_t i = 0; i < sizeof(k_lunasay_demo_family) / sizeof(k_lunasay_demo_family[0]); ++i) {
+            seed_err = faculty175_charts_profile_save((int)i, &k_lunasay_demo_family[i]);
+            if (seed_err != ESP_OK) break;
+        }
+        if (seed_err == ESP_OK && nvs_open(CHARTS_NVS_NS, NVS_READWRITE, &nvs) == ESP_OK) {
+            seed_err = nvs_set_u8(nvs, CHARTS_KEY_LUNASAY_FAMILY_SEEDED, 1);
+            if (seed_err == ESP_OK) seed_err = nvs_commit(nvs);
+            nvs_close(nvs);
+        }
+        if (seed_err == ESP_OK) {
+            ESP_LOGI(TAG, "provisioned approved LunaSay family charts");
+            charts_cache_reload_from_nvs();
+            return;
+        }
+        ESP_LOGW(TAG, "LunaSay family chart NVRAM provisioning failed: %s", esp_err_to_name(seed_err));
+    }
+#endif
     if (nvs_open(CHARTS_NVS_NS, NVS_READWRITE, &nvs) != ESP_OK) {
         return;
     }
     uint8_t seeded = 0;
     if (nvs_get_u8(nvs, CHARTS_KEY_SEEDED, &seeded) == ESP_OK && seeded != 0) {
         nvs_close(nvs);
+#if defined(ASTROLABE_FORCE_VARIANT_LUNASAY)
+        faculty175_birth_chart_t existing = {};
+        if (!charts_read_primary_nvs(&existing)) {
+            (void)faculty175_charts_save_primary(&k_lunasay_demo_primary);
+            ESP_LOGI(TAG, "seeded authorized LunaSay demo primary chart");
+        }
+#endif
         charts_cache_reload_from_nvs();
         return;
     }
@@ -1039,16 +1136,19 @@ void faculty175_charts_ensure_family_seed(void)
     }
 
 #if defined(ASTROLABE_FORCE_VARIANT_LUNASAY)
-    /* A retail LunaSay must never inherit the developer family's names or birth
-     * data from its firmware image. Existing NVS survives an app-only update;
-     * a fresh device remains empty until the owner configures or syncs it. */
+    /* Preserve any saved owner chart; provision Camille only when the primary
+     * slot is empty, as explicitly requested for the LunaSay demo. */
+    faculty175_birth_chart_t primary = {};
+    if (!charts_read_primary_nvs(&primary)) {
+        (void)faculty175_charts_save_primary(&k_lunasay_demo_primary);
+    }
     if (nvs_open(CHARTS_NVS_NS, NVS_READWRITE, &nvs) == ESP_OK) {
         (void)nvs_set_u8(nvs, CHARTS_KEY_SEEDED, 1);
         (void)nvs_commit(nvs);
         nvs_close(nvs);
     }
     charts_cache_reload_from_nvs();
-    ESP_LOGI(TAG, "LunaSay family charts await owner setup");
+    ESP_LOGI(TAG, "LunaSay primary chart initialized");
     return;
 #else
     faculty175_birth_chart_t primary = {};
@@ -1205,6 +1305,8 @@ const char *faculty175_charts_role_label(faculty175_chart_role_t role)
             return "self";
         case FACULTY175_CHART_ROLE_CHILD:
             return "child";
+        case FACULTY175_CHART_ROLE_HUSBAND:
+            return "husband";
         case FACULTY175_CHART_ROLE_PARTNER:
         default:
             return "partner";

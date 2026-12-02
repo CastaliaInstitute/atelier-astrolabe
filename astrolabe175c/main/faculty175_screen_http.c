@@ -1494,6 +1494,12 @@ static esp_err_t api_settings_send(httpd_req_t *req, esp_err_t apply_err)
         cJSON_AddNumberToObject(touch, "rawY", touch_status.raw_y);
         cJSON_AddNumberToObject(touch, "x", touch_status.x);
         cJSON_AddNumberToObject(touch, "y", touch_status.y);
+        cJSON *frame = cJSON_AddArrayToObject(touch, "rawFrame");
+        if (frame != NULL) {
+            for (size_t i = 0; i < sizeof(touch_status.raw_frame); ++i) {
+                cJSON_AddItemToArray(frame, cJSON_CreateNumber(touch_status.raw_frame[i]));
+            }
+        }
     }
 
     faculty175_ota_status_t ota_status = {};
@@ -1955,7 +1961,7 @@ static esp_err_t api_voice_post(httpd_req_t *req)
     esp_err_t err = ESP_OK;
     bool accepted = false;
     if (strcasecmp(action, "tts") == 0 || strcasecmp(action, "read") == 0) {
-        accepted = faculty175_request_current_face_tts();
+        accepted = faculty175_request_lunasay_lunar_tts();
         err = accepted ? ESP_OK : ESP_FAIL;
     } else if (strcasecmp(action, "stt") == 0 || strcasecmp(action, "capture") == 0) {
         uint32_t capture_ms = 9000;
@@ -2048,6 +2054,7 @@ static esp_err_t api_voice_get(httpd_req_t *req)
                                    : 0u);
         add_json_string(face_tts_json, "slug", face_tts.slug);
         add_json_string(face_tts_json, "err", esp_err_to_name(face_tts.err));
+        add_json_string(face_tts_json, "detail", face_tts.detail);
     }
     char *reply = cJSON_PrintUnformatted(root);
     cJSON_Delete(root);

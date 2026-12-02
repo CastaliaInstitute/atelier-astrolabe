@@ -99,6 +99,8 @@ typedef struct {
     uint32_t max_seconds;
     uint32_t min_ms;
     uint32_t capture_cooldown_ms;
+    /** Arm a bounded manual listening window after streamed replies. */
+    uint32_t post_reply_listen_ms;
     uint32_t capture_ring_slots;
     uint32_t capture_segment_ms;
     UBaseType_t listen_priority;

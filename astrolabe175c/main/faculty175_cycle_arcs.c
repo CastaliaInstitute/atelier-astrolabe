@@ -8,7 +8,6 @@
 #include "faculty175_board.h"
 
 #define TAU_F 6.28318530718f
-#define LUNAR_SYNODIC_SECONDS 2551443.0
 #define SOLAR_CYCLE_SECONDS (365.2425 * 86400.0 * 11.0)
 #define SOLAR_YEAR_SECONDS (365.2425 * 86400.0)
 
@@ -34,8 +33,152 @@ static time_t cycle_epoch(uint32_t anim_ms)
 float faculty175_cycle_lunar_phase(uint32_t anim_ms)
 {
     const time_t epoch = cycle_epoch(anim_ms);
-    const double known_new_moon = 947182440.0; /* 2000-01-06T18:14:00Z */
-    return (float)wrap01(((double)epoch - known_new_moon) / LUNAR_SYNODIC_SECONDS);
+    const double jd = (double)epoch / 86400.0 + 2440587.5;
+    const double d = jd - 2451545.0;
+    const double rad = 0.017453292519943295;
+    const double mean_sun = wrap01((357.529 + 0.98560028 * d) / 360.0) * 360.0;
+    const double mean_moon = wrap01((134.963 + 13.064993 * d) / 360.0) * 360.0;
+    const double mean_elongation = wrap01((297.850 + 12.190749 * d) / 360.0) * 360.0;
+    const double argument_latitude = wrap01((93.272 + 13.229350 * d) / 360.0) * 360.0;
+    const double sun_lon = wrap01((280.466 + 0.98564736 * d +
+                                   1.915 * sin(mean_sun * rad) +
+                                   0.020 * sin(2.0 * mean_sun * rad)) / 360.0) * 360.0;
+    const double moon_lon = wrap01((218.316 + 13.176396 * d +
+                                    6.289 * sin(mean_moon * rad) +
+                                    1.274 * sin((2.0 * mean_elongation - mean_moon) * rad) +
+                                    0.658 * sin(2.0 * mean_elongation * rad) +
+                                    0.214 * sin(2.0 * mean_moon * rad) -
+                                    0.186 * sin(mean_sun * rad) -
+                                    0.114 * sin(2.0 * argument_latitude * rad)) / 360.0) * 360.0;
+    const double moon_lat = 5.128 * sin(argument_latitude * rad) +
+                            0.280 * sin((mean_moon + argument_latitude) * rad) +
+                            0.277 * sin((mean_moon - argument_latitude) * rad) +
+                            0.173 * sin((2.0 * mean_elongation - argument_latitude) * rad);
+    const double delta = (moon_lon - sun_lon) * rad;
+    const double beta = moon_lat * rad;
+    const double cos_elongation = fmax(-1.0, fmin(1.0, cos(beta) * cos(delta)));
+    const double elongation = acos(cos_elongation) / 6.2831853071795864769;
+    const double signed_delta = wrap01((moon_lon - sun_lon) / 360.0);
+    return (float)(signed_delta <= 0.5 ? elongation : 1.0 - elongation);
+}
+
+/* Return the Sun direction in the Moon's apparent disk coordinates. Project
+ * the local zenith into the Moon's tangent plane; this uses observer latitude
+ * and sidereal direction to orient the terminator as it appears in the sky. */
+void faculty175_cycle_lunar_sun_vector(uint32_t anim_ms,
+                                        double observer_lat_deg,
+                                        double observer_lon_deg,
+                                        float *screen_x,
+                                        float *screen_y,
+                                        float *toward_observer)
+{
+    if (screen_x == NULL || screen_y == NULL || toward_observer == NULL) {
+        return;
+    }
+
+    const double rad = 0.017453292519943295;
+    const double jd = (double)cycle_epoch(anim_ms) / 86400.0 + 2440587.5;
+    const double d = jd - 2451545.0;
+    const double mean_sun = wrap01((357.529 + 0.98560028 * d) / 360.0) * 360.0;
+    const double mean_moon = wrap01((134.963 + 13.064993 * d) / 360.0) * 360.0;
+    const double mean_elongation = wrap01((297.850 + 12.190749 * d) / 360.0) * 360.0;
+    const double argument_latitude = wrap01((93.272 + 13.229350 * d) / 360.0) * 360.0;
+    const double sun_lon = wrap01((280.466 + 0.98564736 * d +
+                                   1.915 * sin(mean_sun * rad) +
+                                   0.020 * sin(2.0 * mean_sun * rad)) / 360.0) * 360.0;
+    const double moon_lon = wrap01((218.316 + 13.176396 * d +
+                                    6.289 * sin(mean_moon * rad) +
+                                    1.274 * sin((2.0 * mean_elongation - mean_moon) * rad) +
+                                    0.658 * sin(2.0 * mean_elongation * rad) +
+                                    0.214 * sin(2.0 * mean_moon * rad) -
+                                    0.186 * sin(mean_sun * rad) -
+                                    0.114 * sin(2.0 * argument_latitude * rad)) / 360.0) * 360.0;
+    const double moon_lat = 5.128 * sin(argument_latitude * rad) +
+                            0.280 * sin((mean_moon + argument_latitude) * rad) +
+                            0.277 * sin((mean_moon - argument_latitude) * rad) +
+                            0.173 * sin((2.0 * mean_elongation - argument_latitude) * rad);
+
+    const double obliquity = 23.439291 * rad;
+    const double sun_lambda = sun_lon * rad;
+    const double moon_lambda = moon_lon * rad;
+    const double moon_beta = moon_lat * rad;
+    const double sun_ra = atan2(cos(obliquity) * sin(sun_lambda), cos(sun_lambda));
+    const double sun_dec = asin(sin(obliquity) * sin(sun_lambda));
+    double moon_ra = atan2(cos(obliquity) * cos(moon_beta) * sin(moon_lambda) -
+                           sin(obliquity) * sin(moon_beta),
+                           cos(moon_beta) * cos(moon_lambda));
+    double moon_dec = asin(sin(moon_beta) * cos(obliquity) +
+                           cos(moon_beta) * sin(obliquity) * sin(moon_lambda));
+
+    if (!isfinite(observer_lat_deg) || observer_lat_deg < -90.0 || observer_lat_deg > 90.0) {
+        observer_lat_deg = 0.0;
+    }
+    if (!isfinite(observer_lon_deg) || observer_lon_deg < -180.0 || observer_lon_deg > 180.0) {
+        observer_lon_deg = 0.0;
+    }
+    const double phi = atan(0.99664719 * tan(observer_lat_deg * rad));
+    const double t = (jd - 2451545.0) / 36525.0;
+    const double lst = (280.46061837 + 360.98564736629 * (jd - 2451545.0) +
+                        0.000387933 * t * t - t * t * t / 38710000.0 +
+                        observer_lon_deg) * rad;
+    double hour_angle = atan2(sin(lst - moon_ra), cos(lst - moon_ra));
+
+    /* Apply the Moon's horizontal parallax before measuring the bright-limb
+     * orientation; the Sun's parallax is negligible at this scale. */
+    const double horizontal_parallax = 0.9507 * rad;
+    const double cos_dec = fmax(1e-6, cos(moon_dec));
+    moon_ra -= horizontal_parallax * cos(phi) * sin(hour_angle) / cos_dec;
+    moon_dec -= horizontal_parallax *
+                (sin(phi) * cos(moon_dec) - cos(phi) * sin(moon_dec) * cos(hour_angle));
+
+    const double moon[3] = {
+        cos(moon_dec) * cos(moon_ra),
+        cos(moon_dec) * sin(moon_ra),
+        sin(moon_dec),
+    };
+    const double sun[3] = {
+        cos(sun_dec) * cos(sun_ra),
+        cos(sun_dec) * sin(sun_ra),
+        sin(sun_dec),
+    };
+    const double zenith[3] = {
+        cos(phi) * cos(lst),
+        cos(phi) * sin(lst),
+        sin(phi),
+    };
+
+    const double zenith_dot_moon = zenith[0] * moon[0] +
+                                   zenith[1] * moon[1] +
+                                   zenith[2] * moon[2];
+    double up[3] = {
+        zenith[0] - zenith_dot_moon * moon[0],
+        zenith[1] - zenith_dot_moon * moon[1],
+        zenith[2] - zenith_dot_moon * moon[2],
+    };
+    double up_len = sqrt(up[0] * up[0] + up[1] * up[1] + up[2] * up[2]);
+    if (up_len < 1e-8) {
+        const double north_dot_moon = moon[2];
+        up[0] = -north_dot_moon * moon[0];
+        up[1] = -north_dot_moon * moon[1];
+        up[2] = 1.0 - north_dot_moon * moon[2];
+        up_len = sqrt(up[0] * up[0] + up[1] * up[1] + up[2] * up[2]);
+    }
+    for (int i = 0; i < 3; ++i) {
+        up[i] /= up_len;
+    }
+
+    /* Moon × up points to celestial west, the screen's right-hand direction. */
+    double right[3] = {
+        moon[1] * up[2] - moon[2] * up[1],
+        moon[2] * up[0] - moon[0] * up[2],
+        moon[0] * up[1] - moon[1] * up[0],
+    };
+    /* Positive means the Sun is on the visible hemisphere (full Moon); a
+     * negative value means it is on the far hemisphere (new Moon). */
+    const double toward = sun[0] * moon[0] + sun[1] * moon[1] + sun[2] * moon[2];
+    *screen_x = (float)(sun[0] * right[0] + sun[1] * right[1] + sun[2] * right[2]);
+    *screen_y = (float)(-(sun[0] * up[0] + sun[1] * up[1] + sun[2] * up[2]));
+    *toward_observer = (float)fmax(-1.0, fmin(1.0, toward));
 }
 
 float faculty175_cycle_solar_phase(uint32_t anim_ms)

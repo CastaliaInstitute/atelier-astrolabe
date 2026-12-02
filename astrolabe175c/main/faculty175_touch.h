@@ -34,6 +34,7 @@ typedef struct {
     int16_t raw_y;
     int16_t x;
     int16_t y;
+    uint8_t raw_frame[16];
 } faculty175_touch_diagnostics_t;
 
 /** Init CST9217 on the shared I2C bus (no-op when touch IC absent). */
