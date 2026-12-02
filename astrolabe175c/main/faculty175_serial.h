@@ -37,6 +37,7 @@ typedef struct {
     uint32_t completed_ms;
     esp_err_t err;
     char slug[32];
+    char detail[384];
 } faculty175_face_tts_status_t;
 
 /** Snapshot the last/current per-face TTS request for remote tour verification. */
@@ -44,6 +45,8 @@ void faculty175_face_tts_status(faculty175_face_tts_status_t *out);
 
 /** Request a TTS reading of the current face. */
 bool faculty175_request_current_face_tts(void);
+/** Request LunaSay's AI lunar reading, selecting the Moon face for display. */
+bool faculty175_request_lunasay_lunar_tts(void);
 /** Run the concise LunaSay showcase faces in sequence, reading each one aloud. */
 bool faculty175_request_face_tour(void);
 /** A tour stops after its current spoken face; it never interrupts audio mid-sentence. */

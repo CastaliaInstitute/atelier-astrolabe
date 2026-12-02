@@ -7,6 +7,7 @@
 
 #include "driver/i2c_master.h"
 #include "esp_err.h"
+#include "esp_lcd_panel_io.h"
 
 /** Waveshare ESP32-S3-Touch-AMOLED-1.75C round visible area (466×466). */
 #define FACULTY175_LCD_W 466
@@ -44,6 +45,9 @@ esp_err_t faculty175_i2c_write_read(uint8_t addr_7bit,
                                     size_t wr_len,
                                     uint8_t *rd,
                                     size_t rd_len);
+esp_err_t faculty175_touch_panel_io_read(uint16_t reg, uint8_t *data, size_t len);
+esp_lcd_panel_io_handle_t faculty175_touch_panel_io_handle(void);
+esp_err_t faculty175_board_test_tone(uint32_t duration_ms);
 
 esp_err_t faculty175_board_init(void);
 bool faculty175_board_audio_ready(void);

@@ -15,6 +15,7 @@ typedef struct {
     uint8_t *mp3;
     size_t mp3_len;
     char mp3_path[64];
+    char error[384];
 } faculty175_voice_result_t;
 
 typedef esp_err_t (*faculty175_voice_tts_chunk_fn)(const uint8_t *mp3_chunk,
@@ -44,6 +45,7 @@ bool faculty175_voice_heap_ready(const char *stage);
 
 /** True when the configured voice endpoint can be called. reason may be NULL. */
 bool faculty175_voice_config_ready(char *reason, size_t reason_cap);
+void faculty175_voice_last_error(char *out, size_t out_cap);
 
 /** POST mono PCM @ 16 kHz to Castalia voice-pipeline (face=faculty). Allocates mp3 on success. */
 esp_err_t faculty175_voice_post_pcm(const uint8_t *pcm,

@@ -197,6 +197,7 @@ static const uint8_t k_mandala_gate_order[64] = {
 
 static hd_mode_t s_hd_mode = HD_MODE_TRANSIT;
 EXT_RAM_BSS_ATTR static hd_relationship_ctx_t s_hd_relationship;
+static bool s_hd_defined_channels[sizeof(k_body_channels) / sizeof(k_body_channels[0])];
 
 static uint16_t c(uint8_t r, uint8_t g, uint8_t b)
 {
@@ -717,17 +718,33 @@ static int channel_lane_offset(const hd_channel_t *channels, size_t count, size_
     return (seen * 2 - (total - 1)) * body_s(4);
 }
 
+static uint16_t circuit_color(const char *circuit)
+{
+    if (strcmp(circuit, "logic") == 0) return c(55, 140, 220);
+    if (strcmp(circuit, "abstract") == 0) return c(137, 93, 203);
+    if (strcmp(circuit, "knowing") == 0) return c(28, 173, 171);
+    if (strcmp(circuit, "integration") == 0) return c(224, 177, 47);
+    if (strcmp(circuit, "centering") == 0) return c(239, 107, 59);
+    if (strcmp(circuit, "ego") == 0) return c(214, 68, 112);
+    if (strcmp(circuit, "defense") == 0) return c(115, 157, 74);
+    return c(110, 104, 88);
+}
+
 static void draw_channels(const hd_palette_t *pal)
 {
-    (void)pal;
-    const uint16_t inactive_fill = c(229, 226, 216);
-    const uint16_t inactive_outline = c(112, 87, 42);
     for (size_t i = 0; i < sizeof(k_body_channels) / sizeof(k_body_channels[0]); ++i) {
         const hd_channel_t *channel = &k_body_channels[i];
         const int offset = channel_lane_offset(k_body_channels, sizeof(k_body_channels) / sizeof(k_body_channels[0]), i);
         const hd_point_t a = body_center_pos(channel->center_a);
         const hd_point_t b = body_center_pos(channel->center_b);
-        fill_body_band(a, b, body_s(7), offset, inactive_fill, inactive_outline);
+        const uint16_t color = circuit_color(channel->circuit);
+        if (s_hd_defined_channels[i]) {
+            fill_body_band(a, b, body_s(10), offset, blend565(pal->bg, color, 0.28f), color);
+            draw_body_segment(a, b, 0.0f, 1.0f, color, body_s(5), offset);
+        } else {
+            const uint16_t inactive = blend565(pal->bg, color, 0.22f);
+            fill_body_band(a, b, body_s(7), offset, inactive, blend565(pal->bg, color, 0.56f));
+        }
     }
 }
 
@@ -1101,6 +1118,7 @@ static void set_gate_state(hd_gate_state_t *states, uint8_t gate, bool design)
 static void draw_mandala_grid(const hd_palette_t *pal, uint32_t anim_ms)
 {
     memset(&s_hd_relationship, 0, sizeof(s_hd_relationship));
+    memset(s_hd_defined_channels, 0, sizeof(s_hd_defined_channels));
     hd_gate_t natal_personality[HD_TRANSIT_BODY_COUNT] = {};
     hd_gate_t natal_design[HD_TRANSIT_BODY_COUNT] = {};
     hd_gate_t realtime[HD_TRANSIT_BODY_COUNT] = {};
@@ -1137,6 +1155,16 @@ static void draw_mandala_grid(const hd_palette_t *pal, uint32_t anim_ms)
         design_count = 0;
         personality = realtime;
         personality_count = build_realtime_transits(anim_ms, realtime, sizeof(realtime) / sizeof(realtime[0]));
+    }
+    if (natal_ok) {
+        for (size_t i = 0; i < sizeof(k_body_channels) / sizeof(k_body_channels[0]); ++i) {
+            const hd_channel_t *channel = &k_body_channels[i];
+            const bool has_gate_a = gate_present(design, design_count, channel->gate_a) ||
+                                    gate_present(personality, personality_count, channel->gate_a);
+            const bool has_gate_b = gate_present(design, design_count, channel->gate_b) ||
+                                    gate_present(personality, personality_count, channel->gate_b);
+            s_hd_defined_channels[i] = has_gate_a && has_gate_b;
+        }
     }
     hd_gate_state_t states[64] = {0};
     for (int i = 0; i < 64; ++i) {

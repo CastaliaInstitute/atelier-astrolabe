@@ -20,6 +20,7 @@
 #include "freertos/event_groups.h"
 #include "freertos/idf_additions.h"
 #include "freertos/queue.h"
+#include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "lwip/lwip_napt.h"
 #include "mbedtls/sha256.h"
@@ -113,7 +114,17 @@ static bool running_from_factory_partition(void)
 
 #define WIFI_CONNECTED_BIT BIT0
 #define WIFI_FAIL_BIT BIT1
+#if defined(ASTROLABE_FORCE_VARIANT_LUNASAY)
+/* LunaSay's fixed-window STT worker holds the streaming TLS/JSON path on this
+ * same cache-safe task.  A 20 KiB stack reached only 1.6 KiB free after the
+ * stream commit, causing the request to fail while unwinding.  Give the
+ * LunaSay worker enough internal stack for that whole path; the pipeline is
+ * stopped during fixed-window capture, so this does not compete with its
+ * websocket's live audio allocations. */
+#define FACULTY175_FACE_TTS_STACK 28672
+#else
 #define FACULTY175_FACE_TTS_STACK 20480
+#endif
 #define FACE_SWIPE_SAVE_IDLE_MS 1500
 #define FACE_SWIPE_SETTLE_MS 280
 #if defined(ASTROLABE_FORCE_VARIANT_LUNASAY)
@@ -125,6 +136,7 @@ static bool running_from_factory_partition(void)
 #define FACE_NAV_DISPLAY_LOCK_TIMEOUT_MS 750
 #endif
 #define FACE_REDRAW_MS 250
+#define FACE_MOON_REDRAW_MS 60000
 #define FACE_DEATHSTAR_REDRAW_MS 125
 #define FACE_POCKETWATCH_REDRAW_MS 250
 #define FACE_TRON_REDRAW_MS 50
@@ -135,6 +147,7 @@ static bool running_from_factory_partition(void)
 #define FACULTY175_AUDIO_PIPELINE_DUPLEX 1
 #define FACULTY175_BUTTON_USES_DUPLEX_PIPELINE 1
 #define FACULTY175_DUPLEX_CAPTURE_UNTIL_SILENCE_MS 0
+#define FACULTY175_DUPLEX_CAPTURE_WINDOW_MS 10000
 #define FACULTY175_PIPELINE_START_BLE 0
 #define LISTEN_CUE_RATE_HZ 16000
 #define LISTEN_CUE_CHUNK_FRAMES 256
@@ -150,7 +163,7 @@ static bool running_from_factory_partition(void)
 #define WIFI_CANDIDATE_MAX 4
 #define FACULTY175_WIFI_START_STACK 6144
 #define FACULTY175_PIPELINE_LISTEN_STACK 4096
-#define FACULTY175_PIPELINE_VOICE_STACK 6144
+#define FACULTY175_PIPELINE_VOICE_STACK 10240
 #define FACULTY175_UI_TASK_STACK 6144
 #if defined(ASTROLABE_FORCE_VARIANT_LUNASAY)
 /*
@@ -166,7 +179,7 @@ static bool running_from_factory_partition(void)
 #endif
 #define FACULTY175_POWER_METRICS_TASK_STACK 4096
 #define FACULTY175_SERIAL_TASK_STACK 8192
-#define FACULTY175_BUTTON_REBOOT_STACK 3328
+#define FACULTY175_BUTTON_REBOOT_STACK 6144
 #define FACULTY175_FACULTY_SAVE_STACK 2048
 #define FACULTY175_FACE_SAVE_STACK 2048
 
@@ -179,6 +192,9 @@ static faculty175_ui_state_t s_ui = FACULTY175_UI_LISTEN;
 static char s_faculty_slug[64] = ASTROLABE_FACULTY_DEFAULT_FACULTY_SLUG;
 static char s_faculty_name[96] = ASTROLABE_FACULTY_DEFAULT_FACULTY_NAME;
 EXT_RAM_BSS_ATTR static char s_history[512];
+/* LunaSay keeps only the active conversation in RAM; personal voice history
+ * must not be persisted alongside the owner's NVRAM profile. */
+EXT_RAM_BSS_ATTR static char s_lunasay_conversation_history[1024];
 static char s_detail[96];
 static faculty175_listen_t s_listen;
 static astrolabe_audio_pipeline_t *s_pipeline;
@@ -212,6 +228,7 @@ static bool s_power_on_battery = false;
 static bool s_power_have_status = false;
 static volatile bool s_battery_stt_armed = false;
 static volatile bool s_battery_network_active = false;
+volatile bool s_voice_network_active = false;
 static uint32_t s_battery_stt_armed_until_ms;
 static faculty175_pmu_status_t s_power_status = {
     .battery_percent = -1,
@@ -221,7 +238,10 @@ static volatile bool s_faculty_ready;
 static volatile bool s_face_tts_busy;
 static volatile bool s_face_tour_active;
 static volatile bool s_face_tour_stop_requested;
-static volatile bool s_qa_stt_busy;
+volatile bool s_qa_stt_busy;
+static bool s_browser_wake_deferred;
+static uint32_t s_lunasay_daily_reading_day_key;
+static bool s_lunasay_daily_reading_day_primed;
 static portMUX_TYPE s_qa_voice_status_mux = portMUX_INITIALIZER_UNLOCKED;
 static faculty175_qa_voice_status_t s_qa_voice_status;
 static portMUX_TYPE s_face_tts_status_mux = portMUX_INITIALIZER_UNLOCKED;
@@ -230,6 +250,7 @@ EXT_RAM_BSS_ATTR static volatile uint32_t s_qa_stt_pending_capture_ms;
 EXT_RAM_BSS_ATTR static bool s_qa_stt_deferred_active;
 static volatile bool s_pipeline_cfg_ready;
 static volatile bool s_pipeline_started;
+static SemaphoreHandle_t s_pipeline_ensure_lock;
 static char s_wifi_ssid[FACULTY175_WIFI_SSID_MAX + 1];
 static TaskHandle_t s_wifi_start_task;
 static TaskHandle_t s_ui_task;
@@ -1197,13 +1218,15 @@ static void ui_task(void *arg)
             continue;
         }
         faculty175_display_lock();
-        const uint32_t face_redraw_ms = face != NULL && face->id == FACULTY175_FACE_DEATHSTAR
-                                            ? FACE_DEATHSTAR_REDRAW_MS
-                                            : (face != NULL && face->id == FACULTY175_FACE_TRON
-                                                   ? FACE_TRON_REDRAW_MS
-                                                   : (face != NULL && face->id == FACULTY175_FACE_POCKETWATCH
-                                                          ? FACE_POCKETWATCH_REDRAW_MS
-                                                          : FACE_REDRAW_MS));
+        const uint32_t face_redraw_ms = face != NULL && face->id == FACULTY175_FACE_MOON
+                                            ? FACE_MOON_REDRAW_MS
+                                            : (face != NULL && face->id == FACULTY175_FACE_DEATHSTAR
+                                                   ? FACE_DEATHSTAR_REDRAW_MS
+                                                   : (face != NULL && face->id == FACULTY175_FACE_TRON
+                                                          ? FACE_TRON_REDRAW_MS
+                                                          : (face != NULL && face->id == FACULTY175_FACE_POCKETWATCH
+                                                                 ? FACE_POCKETWATCH_REDRAW_MS
+                                                                 : FACE_REDRAW_MS)));
         if (s_nav_mode && force_draw) {
             draw_nav_preview(anim_ms);
             last_face_draw_ms = anim_ms;
@@ -1231,18 +1254,25 @@ static void ui_task(void *arg)
 
 static void append_history(const char *user, const char *reply)
 {
-    if (faculty175_face_profile_current() == FACULTY175_FACE_PROFILE_LUNASAY) {
-        return;
-    }
+    const bool lunasay = faculty175_face_profile_current() == FACULTY175_FACE_PROFILE_LUNASAY;
+    char *history = lunasay ? s_lunasay_conversation_history : s_history;
+    const size_t history_cap = lunasay ? sizeof(s_lunasay_conversation_history) : sizeof(s_history);
     char chunk[256];
     snprintf(chunk, sizeof(chunk), "User: %s | Faculty: %s", user != NULL ? user : "", reply != NULL ? reply : "");
-    if (s_history[0] != '\0') {
-        faculty175_strlcpy(s_history + strlen(s_history), " || ", sizeof(s_history) - strlen(s_history));
+    if (history[0] != '\0') {
+        faculty175_strlcpy(history + strlen(history), " || ", history_cap - strlen(history));
     }
-    faculty175_strlcpy(s_history + strlen(s_history), chunk, sizeof(s_history) - strlen(s_history));
-    if (strlen(s_history) > sizeof(s_history) / 2) {
-        memmove(s_history, s_history + strlen(s_history) / 2, strlen(s_history) / 2 + 1);
+    faculty175_strlcpy(history + strlen(history), chunk, history_cap - strlen(history));
+    if (strlen(history) > history_cap / 2) {
+        memmove(history, history + strlen(history) / 2, strlen(history) / 2 + 1);
     }
+}
+
+static const char *voice_conversation_history(void)
+{
+    return faculty175_face_profile_current() == FACULTY175_FACE_PROFILE_LUNASAY
+               ? s_lunasay_conversation_history
+               : s_history;
 }
 
 static void prompt_append(char *out, size_t cap, size_t *off, const char *fmt, ...)
@@ -1887,6 +1917,131 @@ static void build_lunasay_daily_facts(char *out, size_t cap)
                   "Do not invent an exact lunar phase, house, aspect, biometric state, or event when it is not supplied.");
 }
 
+static void append_lunasay_lunar_personalization(char *out,
+                                                 size_t cap,
+                                                 size_t *off)
+{
+    if (out == NULL || cap == 0 || off == NULL || *off >= cap) {
+        return;
+    }
+
+    faculty175_charts_ensure_family_seed();
+    faculty175_birth_chart_t user = {};
+    faculty175_chart_positions_t natal = {};
+    const bool have_natal =
+        faculty175_charts_primary(&user) && faculty175_charts_birth_positions(&user, &natal);
+    char greeting_name[sizeof(user.name)] = "Camille";
+    if (have_natal && user.name[0] != '\0') {
+        faculty175_strlcpy(greeting_name, user.name, sizeof(greeting_name));
+        char *name_end = strpbrk(greeting_name, " \t");
+        if (name_end != NULL) {
+            *name_end = '\0';
+        }
+    }
+    prompt_append(out, cap, off,
+                  "Greet the listener warmly by name, %s, at the start of the reading; keep it brief and natural. ",
+                  greeting_name);
+    if (have_natal) {
+        prompt_append(out,
+                      cap,
+                      off,
+                      "Personalization: primary natal chart for %s — Sun %s, Moon %s, Mercury %s, Venus %s, Mars %s, Jupiter %s, Saturn %s. ",
+                      user.name,
+                      faculty175_charts_zodiac_abbr(natal.lon[0]),
+                      faculty175_charts_zodiac_abbr(natal.lon[1]),
+                      faculty175_charts_zodiac_abbr(natal.lon[2]),
+                      faculty175_charts_zodiac_abbr(natal.lon[3]),
+                      faculty175_charts_zodiac_abbr(natal.lon[4]),
+                      faculty175_charts_zodiac_abbr(natal.lon[5]),
+                      faculty175_charts_zodiac_abbr(natal.lon[6]));
+    } else {
+        prompt_append(out, cap, off,
+                      "Primary natal chart is not configured. ");
+    }
+
+    /* Family profiles are persisted in chart NVRAM alongside the primary chart.
+     * Include their natal anchors and explicit relationship roles in the model
+     * input, while keeping the spoken reading centered on the listener. */
+    const int family_count = faculty175_charts_profile_count();
+    for (int slot = 0; slot < FACULTY175_CHART_PROFILE_SLOTS; ++slot) {
+        faculty175_birth_chart_t family = {};
+        faculty175_chart_positions_t family_natal = {};
+        if (!faculty175_charts_profile_get(slot, &family) ||
+            family.role == FACULTY175_CHART_ROLE_SELF ||
+            !faculty175_charts_birth_positions(&family, &family_natal)) {
+            continue;
+        }
+        prompt_append(out,
+                      cap,
+                      off,
+                      "Saved family natal context (%d profiles): %s (%s), Sun %s, Moon %s. Consider how today’s Moon phase may symbolically resonate with this family member’s natal Sun and Moon, and weave in a gentle family relationship reflection if relevant. Keep Camille central, avoid ranking family members, and never assign children emotional responsibility. ",
+                      family_count,
+                      family.name,
+                      faculty175_charts_role_label(family.role),
+                      faculty175_charts_zodiac_abbr(family_natal.lon[0]),
+                      faculty175_charts_zodiac_abbr(family_natal.lon[1]));
+    }
+
+    faculty175_chart_positions_t transits = {};
+    const time_t now = time(NULL);
+    if (now >= 1704067200 && faculty175_charts_positions_at(now, &transits)) {
+        prompt_append(out,
+                      cap,
+                      off,
+                      "Current transits: Sun %s, Moon %s, Mercury %s, Venus %s, Mars %s, Jupiter %s, Saturn %s. ",
+                      faculty175_charts_zodiac_abbr(transits.lon[0]),
+                      faculty175_charts_zodiac_abbr(transits.lon[1]),
+                      faculty175_charts_zodiac_abbr(transits.lon[2]),
+                      faculty175_charts_zodiac_abbr(transits.lon[3]),
+                      faculty175_charts_zodiac_abbr(transits.lon[4]),
+                      faculty175_charts_zodiac_abbr(transits.lon[5]),
+                      faculty175_charts_zodiac_abbr(transits.lon[6]));
+        if (have_natal) {
+            append_transit_to_natal_prompt(out, cap, off, &natal, &transits, 5);
+            append_transit_temporal_prompt(out, cap, off, &natal, now);
+        }
+    } else {
+        prompt_append(out, cap, off, "Current transit positions are unavailable. ");
+    }
+
+    const float lunar_phase = faculty175_cycle_lunar_phase(0);
+    prompt_append(out,
+                  cap,
+                  off,
+                  "Lunar phase estimate: %s, cycle fraction %.3f where 0 is new and 0.5 is full. ",
+                  faculty175_cycle_lunar_label(lunar_phase),
+                  (double)lunar_phase);
+
+    faculty175_cycle_health_status_t cycle = {};
+    if (faculty175_cycle_health_status(&cycle) == ESP_OK && cycle.configured) {
+        if (cycle.time_valid) {
+            prompt_append(out,
+                          cap,
+                          off,
+                          "Private menstrual-cycle context from the last user-logged period: estimated day %u of %u, device-estimated phase %s. It is a self-reported estimate, not medical information. Use only as optional, gentle reflective context; do not infer ovulation, fertility, pregnancy, illness, or diagnosis, and never state the logged date. ",
+                          cycle.day,
+                          cycle.cycle_length,
+                          faculty175_cycle_health_phase_label(cycle.phase));
+            if (cycle.day == cycle.period_length) {
+                prompt_append(out,
+                              cap,
+                              off,
+                              "The self-reported period estimate reaches its configured final day today; treat this only as a private reflective cue, not a health fact. ");
+            }
+        } else {
+            prompt_append(out,
+                          cap,
+                          off,
+                          "Private menstrual-cycle context is configured, but the current date is unavailable. Do not infer a cycle day or phase or state the logged date. ");
+        }
+    } else {
+        prompt_append(out,
+                      cap,
+                      off,
+                      "No private menstrual-cycle context is configured; do not ask for or infer it. ");
+    }
+}
+
 static void build_face_prompt(const faculty175_face_desc_t *face,
                               char *out,
                               size_t cap,
@@ -1939,7 +2094,8 @@ static void build_face_prompt(const faculty175_face_desc_t *face,
             break;
         case FACULTY175_FACE_MOON:
             prompt_append(out, cap, &off,
-                          "The visible data is a full-screen lunar texture with phase occlusion; describe the moon image and the current date context. ");
+                          "The visible data is a full-screen lunar texture with phase occlusion. Give a fresh, conversational 30 to 45 word reading for today. Start with the supplied warm greeting, connect at most one supplied current transit to a natal placement, and end with one grounded reflection tied to today's Moon phase. Speak slowly and gently, with a small pause between thoughts. Treat astrology as symbolic reflection, not certainty or prediction. Treat menstrual-cycle context as private and optional; if the reported period is at its estimated final day, let that gently inform a reflection about easing into what comes next without making biological claims. Do not name cycle day or phase unless asked, never reveal a logged date, and never make medical claims or predict biological events. ");
+            append_lunasay_lunar_personalization(out, cap, &off);
             break;
         case FACULTY175_FACE_CYCLE: {
             faculty175_cycle_health_status_t cycle = {};
@@ -2222,6 +2378,18 @@ static bool lunasay_daily_cache_prepare(char date_out[11], unsigned *slot_out)
                      slot,
                      k_daily_slugs[i]);
             unlink(stale_path);
+            snprintf(stale_path,
+                     sizeof(stale_path),
+                     "/voice/lunasay-v2-d%u-%s.mp3",
+                     slot,
+                     k_daily_slugs[i]);
+            unlink(stale_path);
+            snprintf(stale_path,
+                     sizeof(stale_path),
+                     "/voice/lunasay-v4-d%u-%s.mp3",
+                     slot,
+                     k_daily_slugs[i]);
+            unlink(stale_path);
         }
         char stale_packet[48];
         snprintf(stale_packet, sizeof(stale_packet), "/voice/lunasay-d%u.json", slot);
@@ -2235,6 +2403,45 @@ static bool lunasay_daily_cache_prepare(char date_out[11], unsigned *slot_out)
     }
     *slot_out = slot;
     return true;
+}
+
+static uint32_t lunasay_local_day_key(void)
+{
+    const time_t now = time(NULL);
+    if (now < 1704067200) {
+        return 0;
+    }
+    struct tm local_tm = {};
+    if (localtime_r(&now, &local_tm) == NULL) {
+        return 0;
+    }
+    return (uint32_t)(local_tm.tm_year + 1900) * 10000u +
+           (uint32_t)(local_tm.tm_mon + 1) * 100u +
+           (uint32_t)local_tm.tm_mday;
+}
+
+static void lunasay_daily_reading_service(void)
+{
+    const uint32_t day_key = lunasay_local_day_key();
+    if (day_key == 0) {
+        return;
+    }
+    if (!s_lunasay_daily_reading_day_primed) {
+        /* The boot reading may start before SNTP has supplied the local date.
+         * Treat the first valid date as that reading's day. */
+        s_lunasay_daily_reading_day_key = day_key;
+        s_lunasay_daily_reading_day_primed = true;
+        return;
+    }
+    if (day_key == s_lunasay_daily_reading_day_key || s_face_tts_busy ||
+        s_face_tour_active || s_qa_stt_busy || s_voice_network_active ||
+        s_qa_stt_pending_capture_ms != 0 || s_qa_stt_deferred_active) {
+        return;
+    }
+    if (faculty175_request_lunasay_lunar_tts()) {
+        s_lunasay_daily_reading_day_key = day_key;
+        FACULTY175_LOG_STAGE(TAG, "tts-face", "new local day reading started day=%u", day_key);
+    }
 }
 
 /* LunaSay's reflective faces are day-bound.  Keep their first generated
@@ -2251,6 +2458,10 @@ static bool lunasay_daily_tts_cache_path(const faculty175_face_desc_t *face,
     }
     switch (face->id) {
         case FACULTY175_FACE_MOON:
+            /* Always generate today's personalized Moon reading live. A
+             * cached MP3 can be stale after the time, cycle, or natal context
+             * changes, so Moon audio is deliberately never read or written. */
+            return false;
         case FACULTY175_FACE_ASTROLOGY:
         case FACULTY175_FACE_TRANSITS:
         case FACULTY175_FACE_SYNASTRY:
@@ -2268,7 +2479,7 @@ static bool lunasay_daily_tts_cache_path(const faculty175_face_desc_t *face,
     if (!lunasay_daily_cache_prepare(date, &slot)) {
         return false;
     }
-    const int n = snprintf(out, cap, "/voice/lunasay-d%u-%s.mp3", slot, face->slug);
+    const int n = snprintf(out, cap, "/voice/lunasay-v4-d%u-%s.mp3", slot, face->slug);
     return n > 0 && (size_t)n < cap;
 }
 
@@ -3046,10 +3257,15 @@ static void face_tts_status_begin(const faculty175_face_desc_t *face)
 
 static void face_tts_status_finish(esp_err_t err)
 {
+    char detail[384] = {};
+    if (err != ESP_OK) {
+        (void)faculty175_voice_last_error(detail, sizeof(detail));
+    }
     portENTER_CRITICAL(&s_face_tts_status_mux);
     s_face_tts_status.busy = false;
     s_face_tts_status.completed_ms = faculty175_log_ms();
     s_face_tts_status.err = err;
+    faculty175_strlcpy(s_face_tts_status.detail, detail, sizeof(s_face_tts_status.detail));
     portEXIT_CRITICAL(&s_face_tts_status_mux);
 }
 
@@ -3070,7 +3286,9 @@ static void face_tts_run_one(faculty175_face_id_t id)
     const bool family_face = face != NULL &&
                              (face->id == FACULTY175_FACE_SYNASTRY ||
                               face->id == FACULTY175_FACE_PARTNER_WELLNESS);
-    const size_t prompt_cap = family_face ? 4096 : 1536;
+    const size_t prompt_cap = family_face || (face != NULL && face->id == FACULTY175_FACE_MOON)
+                                  ? 4096
+                                  : 1536;
     char *prompt = heap_caps_malloc(prompt_cap, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     faculty175_voice_result_t *result = heap_caps_calloc(1, sizeof(*result), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (prompt == NULL) {
@@ -3106,7 +3324,11 @@ static void face_tts_run_one(faculty175_face_id_t id)
                                                          daily_cache_path,
                                                          sizeof(daily_cache_path));
     char packet_spoken[384] = {};
-    if (daily_face &&
+    /* The Moon prompt carries private cycle context and live natal/transit
+     * details. Generate it through the grounded per-face prompt, not the
+     * shared daily packet that also serves unrelated reading faces. */
+    const bool use_daily_packet = daily_face && face->id != FACULTY175_FACE_MOON;
+    if (use_daily_packet &&
         lunasay_daily_packet_spoken(face, packet_spoken, sizeof(packet_spoken))) {
         FACULTY175_LOG_STAGE(TAG, "tts-face", "daily packet TTS %s", slug);
         ui_set(FACULTY175_UI_SPEAK, face->label);
@@ -3199,6 +3421,13 @@ static void face_tour_run(void)
         FACULTY175_FACE_CONVERSATION,
     };
 
+    const bool resume_pipeline = s_pipeline != NULL || s_pipeline_started;
+    if (resume_pipeline) {
+        const esp_err_t stop_err = pipeline_stop_runtime();
+        if (stop_err != ESP_OK) {
+            FACULTY175_LOG_STAGE_W(TAG, "face-tour", "pipeline pause failed: %s", esp_err_to_name(stop_err));
+        }
+    }
     s_face_tour_active = true;
     printf("face-tour: start count=%u\n", (unsigned)(sizeof(k_tour_faces) / sizeof(k_tour_faces[0])));
     fflush(stdout);
@@ -3229,6 +3458,12 @@ static void face_tour_run(void)
     }
     s_face_tts_busy = false;
     s_face_tour_active = false;
+    if (resume_pipeline) {
+        const esp_err_t start_err = pipeline_ensure_ready();
+        if (start_err != ESP_OK) {
+            FACULTY175_LOG_STAGE_W(TAG, "face-tour", "pipeline resume failed: %s", esp_err_to_name(start_err));
+        }
+    }
     printf("face-tour: done%s\n", s_face_tour_stop_requested ? " stopped" : "");
     fflush(stdout);
 }
@@ -3244,7 +3479,45 @@ static void face_tts_worker_task(void *arg)
             } else if (req.type == VOICE_WORK_FACE_TOUR) {
                 face_tour_run();
             } else {
+                const bool resume_pipeline = s_pipeline != NULL || s_pipeline_started;
+                if (resume_pipeline) {
+                    const esp_err_t stop_err = pipeline_stop_runtime();
+                    if (stop_err != ESP_OK) {
+                        FACULTY175_LOG_STAGE_W(TAG,
+                                               "tts-face",
+                                               "pipeline pause failed before reading: %s",
+                                               esp_err_to_name(stop_err));
+                        face_tts_status_finish(stop_err);
+                        s_face_tts_busy = false;
+                        continue;
+                    }
+                }
                 face_tts_run_one(req.id);
+#if defined(ASTROLABE_FORCE_VARIANT_LUNASAY)
+                faculty175_face_tts_status_t status = {};
+                faculty175_face_tts_status(&status);
+                const bool moon_reading = req.id == FACULTY175_FACE_MOON &&
+                                          !s_face_tour_active && status.err == ESP_OK;
+#else
+                const bool moon_reading = false;
+#endif
+                if (resume_pipeline) {
+                    const esp_err_t start_err = pipeline_ensure_ready();
+                    if (start_err != ESP_OK) {
+                        FACULTY175_LOG_STAGE_W(TAG,
+                                               "tts-face",
+                                               "pipeline resume failed after reading: %s",
+                                               esp_err_to_name(start_err));
+                    } else if (moon_reading) {
+                        const esp_err_t listen_err = faculty175_request_streaming_capture(
+                            FACULTY175_DUPLEX_CAPTURE_WINDOW_MS);
+                        FACULTY175_LOG_STAGE(TAG,
+                                             "listen",
+                                             "post-reading capture %s ms=%u",
+                                             esp_err_to_name(listen_err),
+                                             (unsigned)FACULTY175_DUPLEX_CAPTURE_WINDOW_MS);
+                    }
+                }
             }
         }
     }
@@ -3314,7 +3587,7 @@ static esp_err_t face_tts_stream_post(const char *prompt,
                                                             post_face,
                                                             s_faculty_slug,
                                                             s_faculty_name,
-                                                            s_history,
+                                                            voice_conversation_history(),
                                                             &stream,
                                                             result);
     if (err == ESP_OK) {
@@ -3342,8 +3615,9 @@ static bool start_face_tts_read(const faculty175_face_desc_t *face)
         face_tts_status_finish(ESP_ERR_INVALID_STATE);
         return true;
     }
-    if (s_face_tts_busy || s_face_tour_active) {
-        FACULTY175_LOG_STAGE_W(TAG, "tts-face", "busy; ignored %s", face->slug);
+    if (s_face_tts_busy || s_face_tour_active || s_voice_network_active ||
+        faculty175_voice_tts_playback_busy()) {
+        FACULTY175_LOG_STAGE_W(TAG, "tts-face", "voice path busy; ignored %s", face->slug);
         printf("tts-face: busy slug=%s\n", face->slug);
         fflush(stdout);
         return true;
@@ -3386,6 +3660,29 @@ bool faculty175_request_current_face_tts(void)
                          face != NULL ? face->slug : "-",
                          handled ? "yes" : "no");
     return handled;
+}
+
+bool faculty175_request_lunasay_lunar_tts(void)
+{
+#if defined(ASTROLABE_FORCE_VARIANT_LUNASAY)
+    const faculty175_face_desc_t *moon = faculty175_faces_get(FACULTY175_FACE_MOON);
+    if (moon == NULL || !faculty175_faces_enabled(moon->id)) {
+        FACULTY175_LOG_STAGE_W(TAG, "tts-face", "LunaSay Moon face unavailable");
+        return false;
+    }
+    if (faculty175_faces_current() != moon) {
+        const esp_err_t set_err = faculty175_faces_set_runtime(moon->id);
+        if (set_err != ESP_OK) {
+            FACULTY175_LOG_STAGE_W(TAG, "tts-face", "select Moon face failed: %s", esp_err_to_name(set_err));
+            return false;
+        }
+        ui_redraw();
+    }
+    FACULTY175_LOG_STAGE(TAG, "tts-face", "LunaSay AI lunar reading requested");
+    return start_face_tts_read(moon);
+#else
+    return faculty175_request_current_face_tts();
+#endif
 }
 
 bool faculty175_request_face_tour(void)
@@ -3434,6 +3731,7 @@ static esp_err_t pipeline_read(int16_t *samples, size_t sample_count, size_t *ou
         s_ui == FACULTY175_UI_THINK || s_ui == FACULTY175_UI_SPEAK;
 #endif
     if (faculty175_ota_active() || faculty175_qa_audio_busy() || faculty175_face_native_audio_busy() ||
+        s_face_tts_busy || s_face_tour_active ||
         faculty175_voice_tts_playback_busy() || ui_blocks_read ||
         (s_low_power_asleep && !continuous_voice_face_active()) ||
         (s_power_on_battery && !continuous_voice_face_active() && !s_battery_stt_armed &&
@@ -3501,12 +3799,14 @@ static void pipeline_result(const char *transcript,
                              "dial reply applied");
         ui_redraw();
     }
+#if !defined(ASTROLABE_FORCE_VARIANT_LUNASAY)
     if (faculty175_face_babel_update_from_transcript(transcript)) {
         faculty175_face_babel_set_reply(reply);
         if (faculty175_faces_set_runtime(FACULTY175_FACE_BABEL) == ESP_OK) {
             ui_redraw();
         }
     }
+#endif
     if (faculty_slug != NULL && faculty_slug[0] != '\0' && strcmp(s_faculty_slug, faculty_slug) != 0) {
         FACULTY175_LOG_STAGE(TAG, "faculty", "active %s -> %s", s_faculty_slug, faculty_slug);
         faculty175_strlcpy(s_faculty_slug, faculty_slug, sizeof(s_faculty_slug));
@@ -3518,9 +3818,11 @@ static void pipeline_result(const char *transcript,
     }
     append_history(transcript, reply);
     save_faculty_to_nvs_async();
+#if !defined(ASTROLABE_FORCE_VARIANT_LUNASAY)
     if (faculty_changed) {
         faculty175_faculty_request_bust(s_faculty_slug);
     }
+#endif
     if (faculty_changed || faculty_name_changed) {
         FACULTY175_LOG_STAGE(TAG, "faculty", "save scheduled");
     }
@@ -3531,10 +3833,14 @@ static void pipeline_event(astrolabe_audio_pipeline_event_t event, const char *d
     (void)user;
     switch (event) {
         case ASTROLABE_AUDIO_PIPELINE_EVENT_LISTENING:
+            s_voice_network_active = false;
+            s_battery_stt_armed = false;
             ui_set(FACULTY175_UI_LISTEN, NULL);
             FACULTY175_LOG_STAGE(TAG, "listen", "ready");
             break;
         case ASTROLABE_AUDIO_PIPELINE_EVENT_CAPTURE_START:
+            /* Avoid unrelated bridge traffic while the voice path is active. */
+            s_voice_network_active = true;
             if (s_power_on_battery) {
                 s_battery_stt_armed = true;
             }
@@ -3568,6 +3874,7 @@ static void pipeline_event(astrolabe_audio_pipeline_event_t event, const char *d
             pipeline_log_tasks("thinking");
             break;
         case ASTROLABE_AUDIO_PIPELINE_EVENT_TRANSCRIPT:
+#if !defined(ASTROLABE_FORCE_VARIANT_LUNASAY)
             if (detail != NULL && detail[0] != '\0') {
                 FACULTY175_LOG_STAGE(TAG, "stt", "%.80s", detail);
                 if (faculty175_face_babel_update_from_transcript(detail)) {
@@ -3577,6 +3884,7 @@ static void pipeline_event(astrolabe_audio_pipeline_event_t event, const char *d
                     FACULTY175_LOG_STAGE(TAG, "babel", "translate intent %.80s", detail);
                 }
             }
+#endif
             break;
         case ASTROLABE_AUDIO_PIPELINE_EVENT_REPLY:
             if (detail != NULL && detail[0] != '\0') {
@@ -3594,6 +3902,7 @@ static void pipeline_event(astrolabe_audio_pipeline_event_t event, const char *d
             pipeline_log_tasks("speaking");
             break;
         case ASTROLABE_AUDIO_PIPELINE_EVENT_TURN_DONE:
+            s_voice_network_active = false;
             s_battery_stt_armed = false;
             s_battery_network_active = false;
             if (s_power_on_battery && !continuous_voice_face_active()) {
@@ -3605,6 +3914,7 @@ static void pipeline_event(astrolabe_audio_pipeline_event_t event, const char *d
             pipeline_log_tasks("turn-done");
             break;
         case ASTROLABE_AUDIO_PIPELINE_EVENT_ERROR:
+            s_voice_network_active = false;
             s_battery_stt_armed = false;
             s_battery_network_active = false;
             if (s_power_on_battery && !continuous_voice_face_active()) {
@@ -3695,8 +4005,11 @@ static void qa_stt_run(uint32_t capture_ms)
     }
 
     sync_voice_context(NULL);
+    FACULTY175_LOG_STAGE(TAG, "stt", "qa voice context ready");
     ui_set(FACULTY175_UI_CAPTURE, "ask");
+    FACULTY175_LOG_STAGE(TAG, "stt", "qa speaker mute begin");
     faculty175_audio_set_speaker_mute(true);
+    FACULTY175_LOG_STAGE(TAG, "stt", "qa speaker mute done");
     /* Preserve consonants and softer word endings for cloud STT.  The simple
      * frame gate is useful for VAD telemetry but was truncating speech. */
     faculty175_audio_noise_suppression_set_enabled(false);
@@ -3706,11 +4019,16 @@ static void qa_stt_run(uint32_t capture_ms)
         .faculty_slug = s_faculty_slug,
         .faculty_name = s_faculty_name,
         .system_instruction = s_voice_system_instruction,
-        .history = s_history,
+        .history = voice_conversation_history(),
     };
-    esp_err_t err = faculty175_audio_reset_capture(1000);
+    /* Establish the cloud stream before reopening the microphone. Opening
+     * the mic starts I2S DMA; leaving it unread while TLS/WebSocket setup can
+     * take several seconds may overrun the RX path before the first frame. */
+    FACULTY175_LOG_STAGE(TAG, "stt", "qa stream open begin");
+    esp_err_t err = faculty175_voice_stt_stream_open(&stream_config);
+    FACULTY175_LOG_STAGE(TAG, "stt", "qa stream open done err=%s", esp_err_to_name(err));
     if (err == ESP_OK) {
-        err = faculty175_voice_stt_stream_open(&stream_config);
+        err = faculty175_audio_reset_capture(1000);
     }
     if (err == ESP_OK) {
         /* The first read switches I2S back from speaker playback to microphone
@@ -3720,6 +4038,22 @@ static void qa_stt_run(uint32_t capture_ms)
         err = faculty175_audio_read(frame, FACULTY175_LISTEN_FRAME_SAMPLES, &primed, 400);
         if (err == ESP_OK && primed == 0) {
             err = ESP_ERR_TIMEOUT;
+        }
+        if (err == ESP_ERR_TIMEOUT) {
+            FACULTY175_LOG_STAGE_W(TAG, "stt", "initial microphone frame timed out; resetting capture once");
+            const esp_err_t reset_err = faculty175_audio_reset_capture(1000);
+            if (reset_err == ESP_OK) {
+                primed = 0;
+                err = faculty175_audio_read(frame,
+                                            FACULTY175_LISTEN_FRAME_SAMPLES,
+                                            &primed,
+                                            800);
+                if (err == ESP_OK && primed == 0) {
+                    err = ESP_ERR_TIMEOUT;
+                }
+            } else {
+                err = reset_err;
+            }
         }
     }
     const uint32_t start_ms = faculty175_log_ms();
@@ -3931,6 +4265,17 @@ esp_err_t faculty175_request_qa_stt_deferred(uint32_t capture_ms)
 
 esp_err_t faculty175_request_streaming_capture(uint32_t capture_ms)
 {
+    if (s_face_tts_busy || s_face_tour_active || s_voice_network_active ||
+        faculty175_voice_tts_playback_busy()) {
+        FACULTY175_LOG_STAGE_W(TAG,
+                               "pipeline",
+                               "capture blocked while voice path is active reading=%s tour=%s network=%s playback=%s",
+                               s_face_tts_busy ? "yes" : "no",
+                               s_face_tour_active ? "yes" : "no",
+                               s_voice_network_active ? "yes" : "no",
+                               faculty175_voice_tts_playback_busy() ? "yes" : "no");
+        return ESP_ERR_INVALID_STATE;
+    }
     const esp_err_t err = pipeline_ensure_ready();
     if (err != ESP_OK) {
         return err;
@@ -4051,6 +4396,10 @@ static esp_err_t pipeline_stop_runtime_impl(bool settings_mode)
     astrolabe_audio_pipeline_destroy(s_pipeline);
     s_pipeline = NULL;
     s_pipeline_started = false;
+#if defined(ASTROLABE_FORCE_VARIANT_LUNASAY)
+    faculty175_audio_noise_suppression_set_enabled(true);
+    faculty175_audio_noise_suppression_reset();
+#endif
     vTaskDelay(pdMS_TO_TICKS(settings_mode ? 600 : 120));
     faculty175_ota_set_auto_paused(false);
     if (!settings_mode) {
@@ -4064,10 +4413,16 @@ static esp_err_t pipeline_stop_runtime_impl(bool settings_mode)
 
 static esp_err_t pipeline_stop_runtime(void)
 {
-    return pipeline_stop_runtime_impl(false);
+    if (s_pipeline_ensure_lock == NULL) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    xSemaphoreTake(s_pipeline_ensure_lock, portMAX_DELAY);
+    const esp_err_t err = pipeline_stop_runtime_impl(false);
+    xSemaphoreGive(s_pipeline_ensure_lock);
+    return err;
 }
 
-static esp_err_t pipeline_ensure_ready(void)
+static esp_err_t pipeline_ensure_ready_unlocked(void)
 {
     if (!s_pipeline_cfg_ready) {
         return ESP_ERR_INVALID_STATE;
@@ -4075,9 +4430,15 @@ static esp_err_t pipeline_ensure_ready(void)
     pipeline_log_heap("ensure-entry");
     if (s_pipeline != NULL && astrolabe_audio_pipeline_unhealthy(s_pipeline)) {
         FACULTY175_LOG_STAGE_W(TAG, "pipeline", "resetting unhealthy pipeline before capture");
-        (void)pipeline_stop_runtime();
+        (void)pipeline_stop_runtime_impl(false);
     }
     if (s_pipeline == NULL) {
+#if defined(ASTROLABE_FORCE_VARIANT_LUNASAY)
+        /* Match the known-good fixed-window STT path: the simple per-frame
+         * gain gate was attenuating quiet consonants in the rolling stream. */
+        faculty175_audio_noise_suppression_set_enabled(false);
+        faculty175_audio_noise_suppression_reset();
+#endif
         faculty175_ota_set_auto_paused(true);
         faculty175_screen_http_stop();
         button_reboot_task_stop_for_pipeline();
@@ -4149,6 +4510,17 @@ static esp_err_t pipeline_ensure_ready(void)
         }
     }
     return ESP_OK;
+}
+
+static esp_err_t pipeline_ensure_ready(void)
+{
+    if (s_pipeline_ensure_lock == NULL) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    xSemaphoreTake(s_pipeline_ensure_lock, portMAX_DELAY);
+    const esp_err_t err = pipeline_ensure_ready_unlocked();
+    xSemaphoreGive(s_pipeline_ensure_lock);
+    return err;
 }
 
 static void pipeline_start_task(void *arg)
@@ -4987,6 +5359,13 @@ static void sync_voice_context_impl(bool allow_flash_cache)
                  " Answer the user's exact watch-face question directly and accurately. "
                  "When asked for a definition, give the neutral conventional definition without challenging its premise. "
                  "Faculty persona may shape tone, but must never refuse because the historical person did not study the topic.");
+        if (lunasay_profile) {
+            const size_t concise_used = strlen(s_voice_system_instruction);
+            snprintf(s_voice_system_instruction + concise_used,
+                     sizeof(s_voice_system_instruction) - concise_used,
+                     " Be conversational and concise: answer directly in one or two natural spoken sentences, "
+                     "maximum 30 words. Do not lecture or list. Pause for the user's reply or next question.");
+        }
     }
     const bool grounded_followup =
         lunasay_profile && face != NULL && !journal_mode &&
@@ -5749,6 +6128,10 @@ static void input_task(void *arg)
                 const uint32_t draw_start_ms = faculty175_log_ms();
                 draw_current_face_now(now_ms);
                 const uint32_t draw_ms = faculty175_log_ms() - draw_start_ms;
+                if (active_face != NULL && active_face->id == FACULTY175_FACE_MOON &&
+                    start_face_tts_read(active_face)) {
+                    FACULTY175_LOG_STAGE(TAG, "tts-face", "touch read %s", active_face->slug);
+                }
                 FACULTY175_LOG_STAGE(TAG,
                                      "nav-metrics",
                                      "exit face=%s save_ms=%u full_draw_ms=%u total_ms=%u",
@@ -6050,7 +6433,10 @@ static void input_task(void *arg)
                 faculty175_display_unlock();
             } else if (!s_nav_mode && gesture.kind == FACULTY175_GESTURE_TAP) {
                 const faculty175_face_desc_t *face = faculty175_faces_current();
-                if (face != NULL && face->id == FACULTY175_FACE_PSYCH_STATE &&
+                if (face != NULL && start_face_tts_read(face)) {
+                    FACULTY175_LOG_STAGE(TAG, "tts-face", "touch read %s", face->slug);
+                    faculty175_gesture_flush();
+                } else if (face != NULL && face->id == FACULTY175_FACE_PSYCH_STATE &&
                     faculty175_face_psych_state_tap(gesture.x, gesture.y)) {
                     ui_redraw();
                     faculty175_gesture_flush();
@@ -6112,6 +6498,24 @@ static void input_task(void *arg)
                 }
             }
 #endif
+            if (face != NULL && face->id == FACULTY175_FACE_MOON && !s_power_on_battery &&
+                s_voice_stream_url[0] != '\0') {
+                const esp_err_t listen_err = faculty175_request_streaming_capture(
+                    FACULTY175_DUPLEX_CAPTURE_UNTIL_SILENCE_MS);
+                FACULTY175_LOG_STAGE(TAG,
+                                     "listen",
+                                     "moon tap duplex STT %s",
+                                     esp_err_to_name(listen_err));
+                if (listen_err == ESP_OK) {
+                    ui_set(FACULTY175_UI_CAPTURE, "ask");
+                    faculty175_gesture_flush();
+                    continue;
+                }
+                FACULTY175_LOG_STAGE_W(TAG,
+                                       "listen",
+                                       "moon tap falling back to reading: %s",
+                                       esp_err_to_name(listen_err));
+            }
             if (face != NULL && start_face_tts_read(face)) {
                 FACULTY175_LOG_STAGE(TAG, "tts-face", "button read %s", face->slug);
             } else if (s_power_on_battery && s_pipeline != NULL) {
@@ -6150,6 +6554,11 @@ void app_main(void)
     boot_probe_err(ESP_OK);
     esp_rom_printf("A0 app_main\n");
     FACULTY175_LOG_STAGE(TAG, "boot", "Astrolabe Faculty — Waveshare ESP32-S3 Touch AMOLED 1.75C");
+    s_pipeline_ensure_lock = xSemaphoreCreateMutex();
+    if (s_pipeline_ensure_lock == NULL) {
+        FACULTY175_LOG_STAGE_E(TAG, "pipeline", "ensure mutex allocation failed");
+        return;
+    }
 #if defined(ASTROLABE_FORCE_VARIANT_LUNASAY)
     /* Reserve the flash-safe listener storage while internal RAM is still
      * contiguous. It is deliberately retained across audio/settings swaps. */
@@ -6172,6 +6581,12 @@ void app_main(void)
     }
     boot_probe_err(nvs_err);
     ESP_ERROR_CHECK(nvs_err);
+#if defined(ASTROLABE_FORCE_VARIANT_LUNASAY)
+    /* Hydrate observer coordinates on the internal boot stack. The Moon
+     * renderer reads only this RAM cache, never NVS from the PSRAM UI task. */
+    faculty175_location_settings_t observer_location = {};
+    (void)faculty175_location_settings_load(&observer_location);
+#endif
 #if ASTROLABE_FACTORY_RECOVERY
     const esp_err_t recovery_storage_err = faculty175_storage_init();
     if (recovery_storage_err != ESP_OK) {
@@ -6439,7 +6854,7 @@ void app_main(void)
         .faculty_slug = s_faculty_slug,
         .faculty_name = s_faculty_name,
         .system_instruction = s_voice_system_instruction,
-        .history = s_history,
+        .history = voice_conversation_history(),
         .interaction_mode = s_voice_interaction_mode,
         .commonplace_mode = s_voice_commonplace_mode,
         .response_format = s_voice_response_format,
@@ -6451,7 +6866,7 @@ void app_main(void)
         .capture_file_path = "/voice/faculty175_utterance.pcm",
         .sample_rate_hz = FACULTY175_AUDIO_RATE,
         .stt_sample_rate_hz = FACULTY175_AUDIO_RATE,
-        .frame_samples = 160,
+        .frame_samples = FACULTY175_LISTEN_FRAME_SAMPLES,
         .rms_start = 750,
         .rms_end = 280,
         .start_frames = 3,
@@ -6459,8 +6874,9 @@ void app_main(void)
         .max_seconds = 15,
         .min_ms = 400,
         .capture_cooldown_ms = 2500,
+        .post_reply_listen_ms = FACULTY175_DUPLEX_CAPTURE_WINDOW_MS,
         .capture_ring_slots = 8,
-        .capture_segment_ms = 500,
+        .capture_segment_ms = 1500,
         .listen_priority = 5,
         .voice_priority = 4,
         .listen_stack = FACULTY175_PIPELINE_LISTEN_STACK,
@@ -6493,8 +6909,20 @@ void app_main(void)
                          pipeline_prewarm_err == ESP_OK ? "ready" : "deferred");
     faculty175_preferences_start();
     ui_set(FACULTY175_UI_LISTEN, NULL);
+#if defined(ASTROLABE_FORCE_VARIANT_LUNASAY)
+    /* Start the Moon reading automatically once Wi-Fi and the voice pipeline
+     * have completed boot prewarm. */
+    vTaskDelay(pdMS_TO_TICKS(1200));
+    if (faculty175_request_lunasay_lunar_tts()) {
+        s_lunasay_daily_reading_day_key = lunasay_local_day_key();
+        s_lunasay_daily_reading_day_primed = s_lunasay_daily_reading_day_key != 0;
+    } else {
+        FACULTY175_LOG_STAGE_W(TAG, "tts-face", "boot lunar reading request unavailable");
+    }
+#endif
     while (true) {
 #if defined(ASTROLABE_FORCE_VARIANT_LUNASAY)
+        lunasay_daily_reading_service();
         if (s_qa_stt_pending_capture_ms != 0) {
             const uint32_t capture_ms = s_qa_stt_pending_capture_ms;
             s_qa_stt_pending_capture_ms = 0;
@@ -6513,8 +6941,16 @@ void app_main(void)
             (void)faculty175_screen_http_start(NULL);
         }
         if (faculty175_screen_http_take_wake_request()) {
+            s_browser_wake_deferred = true;
+            FACULTY175_LOG_STAGE(TAG, "http", "browser wake accepted; waiting for voice work to finish");
+        }
+        if (s_browser_wake_deferred && !s_voice_network_active && !s_qa_stt_busy &&
+            !s_face_tts_busy && !s_face_tour_active) {
+            s_browser_wake_deferred = false;
             FACULTY175_LOG_STAGE(TAG, "http", "browser wake requested; pausing audio for settings");
+            xSemaphoreTake(s_pipeline_ensure_lock, portMAX_DELAY);
             const esp_err_t stop_err = pipeline_stop_runtime_impl(true);
+            xSemaphoreGive(s_pipeline_ensure_lock);
             if (stop_err != ESP_OK) {
                 FACULTY175_LOG_STAGE_W(TAG, "http", "audio pause failed: %s", esp_err_to_name(stop_err));
                 (void)faculty175_screen_http_start(NULL);

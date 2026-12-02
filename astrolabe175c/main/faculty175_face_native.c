@@ -715,6 +715,11 @@ static void draw_celestial(const faculty175_native_face_t *face, uint32_t anim_m
         const uint16_t crater_floor = rgb(146, 148, 144);
         const uint16_t crater_rim = rgb(220, 216, 202);
         faculty175_display_fill_circle(cx, cy, 126, highland);
+        /* Gentle, offset cool shadows and a soft upper-left highlight add
+         * spherical form while keeping the phase edge crisp and readable. */
+        faculty175_display_fill_circle(cx + 10, cy + 8, 108, rgb(178, 179, 174));
+        faculty175_display_fill_circle(cx - 10, cy - 10, 92, rgb(194, 193, 184));
+        faculty175_display_fill_circle(cx - 32, cy - 32, 46, rgb(200, 198, 188));
 
         /* Broad, low-contrast maria establish recognizable lunar terrain. All
          * features stay inside the disc; the phase shadow below clips them to
@@ -737,7 +742,9 @@ static void draw_celestial(const faculty175_native_face_t *face, uint32_t anim_m
             faculty175_display_draw_circle(x + 1, y + 1, r > 6 ? r - 3 : r - 2, mare);
         }
 
-        const int shadow = -74 + (int)lrintf(phase * 148.0f);
+        const float phase_angle = phase * 6.2831853f;
+        const float shadow_direction = phase < 0.5f ? -1.0f : 1.0f;
+        const int shadow = (int)lrintf(shadow_direction * 128.0f * (1.0f - cosf(phase_angle)));
         faculty175_display_fill_circle(cx + shadow, cy, 128, rgb(8, 10, 18));
         faculty175_display_draw_circle(cx, cy, 126, rgb(224, 220, 208));
         faculty175_cycle_draw_lunar_arc(cx, cy, 212, anim_ms);

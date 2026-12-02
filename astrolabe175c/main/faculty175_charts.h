@@ -17,6 +17,7 @@ typedef enum {
     FACULTY175_CHART_ROLE_SELF = 0,
     FACULTY175_CHART_ROLE_PARTNER = 1,
     FACULTY175_CHART_ROLE_CHILD = 2,
+    FACULTY175_CHART_ROLE_HUSBAND = 3,
 } faculty175_chart_role_t;
 
 typedef struct {
